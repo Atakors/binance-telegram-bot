@@ -66,7 +66,8 @@ This repo includes a [`render.yaml`](render.yaml) Blueprint and a built-in `/hea
 1. Open [Render Dashboard](https://dashboard.render.com) → **New +** → **Blueprint** and connect `https://github.com/Atakors/binance-telegram-bot`.
 2. Fill in the prompted environment variables (`TELEGRAM_BOT_TOKEN`, `ALLOWED_USER_IDS`, `BINANCE_API_KEY`, `BINANCE_API_SECRET`, `CF_ANALYZER_URL`, `CF_ANALYZER_TOKEN`).
 3. **Stop your local bot instance** before deploying so Telegram doesn't return `409 Conflict` from two pollers using the same bot token.
-4. **Notes on Render plans**:
+4. **Region & Render plans**:
+   - **Region**: `render.yaml` sets `region: frankfurt` (EU) because Binance blocks requests from Render's default US regions (`oregon`/`ohio`) with HTTP 451 (`restricted location`). If you already created a US service on Render, delete and recreate it in **Frankfurt (EU Central)** or **Singapore**.
    - **Free Web Service**: Spins down after 15 minutes without HTTP traffic (an external ping to `https://<your-app>.onrender.com/health` keeps it awake), and filesystem storage is ephemeral across restarts.
    - **Starter Plan + Persistent Disk** (recommended for 24/7 DCA/SL/TP): Mount a Render Disk at `/var/data` and set `DATABASE_PATH=/var/data/bot.db` (or use a Render **Background Worker**).
 

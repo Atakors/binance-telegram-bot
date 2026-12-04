@@ -2,6 +2,7 @@ services:
   - type: web
     name: binance-telegram-bot
     runtime: python
+    region: frankfurt
     plan: free
     buildCommand: pip install .
     startCommand: binance-tg-bot
