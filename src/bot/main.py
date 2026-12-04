@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
+import os
 import sys
 
 from telegram import BotCommand
@@ -64,6 +66,47 @@ def _configure_logging(level_name: str) -> None:
     )
 
 
+async def start_health_server(
+    port: int, settings: Settings, host: str = "0.0.0.0"
+) -> asyncio.AbstractServer:
+    """Start a lightweight HTTP /health endpoint for Render Web Services."""
+
+    async def _handle_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            try:
+                await asyncio.wait_for(reader.read(1024), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
+            payload = json.dumps(
+                {
+                    "ok": True,
+                    "service": "binance-telegram-bot",
+                    "mode": settings.binance_mode,
+                }
+            ).encode("utf-8")
+            response = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + payload
+            )
+            writer.write(response)
+            await writer.drain()
+        except Exception:
+            logger.debug("Healthcheck connection error", exc_info=True)
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    return await asyncio.start_server(_handle_client, host=host, port=port)
+
+
 def build_application(settings: Settings) -> Application:
     """Create and wire the python-telegram-bot Application with MAX automation."""
     exchange = BinanceService(settings)
@@ -73,8 +116,20 @@ def build_application(settings: Settings) -> Application:
     handlers = BotHandlers(settings, exchange, pending_orders, storage, ai_analyzer)
 
     engine_holder: list[AutomationEngine] = []
+    health_server_holder: list[asyncio.AbstractServer] = []
 
     async def post_init(app: Application) -> None:
+        raw_port = os.environ.get("PORT", "").strip()
+        if raw_port:
+            try:
+                port = int(raw_port)
+            except ValueError:
+                port = 0
+            if port > 0:
+                server = await start_health_server(port, settings)
+                health_server_holder.append(server)
+                logger.info("HTTP healthcheck server listening on 0.0.0.0:%d", port)
+
         await exchange.initialize()
         await app.bot.set_my_commands(BOT_COMMANDS)
 
@@ -101,10 +156,13 @@ def build_application(settings: Settings) -> Application:
         del app
         for engine in engine_holder:
             await engine.stop()
+        for server in health_server_holder:
+            server.close()
+            await server.wait_closed()
         await ai_analyzer.close()
         await exchange.close()
         storage.close()
-        logger.info("Engine, AI analyzer, exchange, and storage closed cleanly.")
+        logger.info("Engine, health server, AI analyzer, exchange, and storage closed cleanly.")
 
     app = (
         Application.builder()

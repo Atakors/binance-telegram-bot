@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: binance-telegram-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install .
+    startCommand: binance-tg-bot
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.12"
+      - key: BINANCE_MODE
+        value: testnet
+      - key: DEFAULT_QUOTE
+        value: USDT
+      - key: MAX_ORDER_USDT
+        value: "500"
+      - key: ENGINE_POLL_SECONDS
+        value: "15"
+      - key: AUTO_TRADE_ENABLED
+        value: "true"
+      - key: LOG_LEVEL
+        value: INFO
+      - key: DATABASE_PATH
+        value: data/bot.db
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ALLOWED_USER_IDS
+        sync: false
+      - key: BINANCE_API_KEY
+        sync: false
+      - key: BINANCE_API_SECRET
+        sync: false
+      - key: CF_ANALYZER_URL
+        sync: false
+      - key: CF_ANALYZER_TOKEN
+        sync: false
