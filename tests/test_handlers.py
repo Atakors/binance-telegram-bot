@@ -1,0 +1,450 @@
+"""Integration tests for bot.handlers.BotHandlers."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from bot.ai_analyzer import AiMarketAnalysis, CloudflareAiAnalyzer, EaProposal
+from bot.config import Settings
+from bot.exchange import BinanceService, OrderBookSummary, OrderPreview, OrderResult, TickerInfo
+from bot.handlers import BotHandlers
+from bot.pending_orders import PendingOrderStore
+from bot.storage import BotStorage
+
+
+def _make_message_update(user_id: int) -> tuple[SimpleNamespace, AsyncMock]:
+    reply_text = AsyncMock()
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=user_id, username="tester"),
+        effective_chat=SimpleNamespace(id=user_id),
+        effective_message=SimpleNamespace(reply_text=reply_text),
+        callback_query=None,
+    )
+    return update, reply_text
+
+
+def _make_callback_update(user_id: int, data: str) -> tuple[SimpleNamespace, SimpleNamespace]:
+    query = SimpleNamespace(
+        data=data,
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+    )
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=user_id, username="tester"),
+        effective_message=None,
+        callback_query=query,
+    )
+    return update, query
+
+
+async def test_auth_checks() -> None:
+    # Empty ALLOWED_USER_IDS guides user to /whoami
+    settings_empty = Settings(_env_file=None, ALLOWED_USER_IDS="")
+    exchange = AsyncMock(spec=BinanceService)
+    handlers = BotHandlers(settings_empty, exchange, PendingOrderStore())
+
+    update, reply = _make_message_update(12345)
+    await handlers.balance(update, SimpleNamespace(args=[]))
+    reply.assert_awaited_once()
+    assert "12345" in reply.call_args.args[0]
+    exchange.get_balances.assert_not_called()
+
+    # Non-whitelisted user blocked
+    settings_strict = Settings(_env_file=None, ALLOWED_USER_IDS="999")
+    handlers_strict = BotHandlers(settings_strict, exchange, PendingOrderStore())
+    update2, reply2 = _make_message_update(12345)
+    await handlers_strict.price(update2, SimpleNamespace(args=["BTC"]))
+    assert "Unauthorized" in reply2.call_args.args[0]
+    exchange.get_ticker.assert_not_called()
+
+
+async def test_buy_confirm_and_cancel_flow() -> None:
+    settings = Settings(
+        _env_file=None,
+        ALLOWED_USER_IDS="100",
+        BINANCE_API_KEY="k",
+        BINANCE_API_SECRET="s",
+    )
+    preview = OrderPreview(
+        symbol="BTC/USDT",
+        side="buy",
+        order_type="market",
+        amount=0.001,
+        limit_price=None,
+        reference_price=50000.0,
+        estimated_total=50.0,
+        quote_currency="USDT",
+    )
+    order_result = OrderResult(
+        order_id="777",
+        symbol="BTC/USDT",
+        side="buy",
+        order_type="market",
+        status="closed",
+        amount=0.001,
+        filled=0.001,
+        average_price=50000.0,
+        cost=50.0,
+    )
+
+    exchange = AsyncMock(spec=BinanceService)
+    exchange.preview_order.return_value = preview
+    exchange.place_order.return_value = order_result
+    exchange.cancel_order.return_value = {"id": "777", "symbol": "BTC/USDT"}
+
+    store = PendingOrderStore(ttl_seconds=60)
+    handlers = BotHandlers(settings, exchange, store)
+
+    # 1. /buy creates preview with Confirm & Cancel buttons
+    update, reply = _make_message_update(100)
+    await handlers.buy(update, SimpleNamespace(args=["BTC", "50usdt"]))
+    reply.assert_awaited_once()
+    markup = reply.call_args.kwargs["reply_markup"]
+    confirm_cb = markup.inline_keyboard[0][0].callback_data
+    cancel_cb = markup.inline_keyboard[0][1].callback_data
+    assert confirm_cb.startswith("ok:")
+    assert cancel_cb.startswith("no:")
+
+    # 2. Clicking Cancel discards without placing order
+    cb_cancel, query_cancel = _make_callback_update(100, cancel_cb)
+    await handlers.on_callback(cb_cancel, SimpleNamespace())
+    query_cancel.answer.assert_awaited_once()
+    query_cancel.edit_message_text.assert_awaited_once()
+    assert "cancelled" in query_cancel.edit_message_text.call_args.args[0].lower()
+    exchange.place_order.assert_not_called()
+
+    # 3. Fresh /buy + Confirm places order and edits message
+    update2, reply2 = _make_message_update(100)
+    await handlers.buy(update2, SimpleNamespace(args=["BTC", "50usdt"]))
+    confirm_cb2 = reply2.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+
+    cb_ok, query_ok = _make_callback_update(100, confirm_cb2)
+    await handlers.on_callback(cb_ok, SimpleNamespace())
+    exchange.place_order.assert_awaited_once_with(preview)
+    assert "777" in query_ok.edit_message_text.call_args.args[0]
+
+    # 4. /cancel command calls exchange.cancel_order
+    update3, reply3 = _make_message_update(100)
+    await handlers.cancel(update3, SimpleNamespace(args=["777", "BTC"]))
+    exchange.cancel_order.assert_awaited_once_with("777", "BTC")
+    assert "777" in reply3.call_args.args[0]
+
+
+async def test_max_commands_and_journal() -> None:
+    settings = Settings(
+        _env_file=None,
+        ALLOWED_USER_IDS="100",
+        BINANCE_API_KEY="k",
+        BINANCE_API_SECRET="s",
+        MAX_ORDER_USDT=500.0,
+    )
+    storage = BotStorage(":memory:")
+    exchange = AsyncMock(spec=BinanceService)
+    exchange.normalize_symbol.side_effect = lambda s: (
+        "BTC/USDT" if s.upper() in ("BTC", "BTC/USDT", "BTCUSDT") else f"{s.upper()}/USDT"
+    )
+    exchange.get_ticker.return_value = TickerInfo(
+        symbol="BTC/USDT",
+        last=60000.0,
+        bid=59995.0,
+        ask=60005.0,
+        percentage=1.5,
+        high=61000.0,
+        low=58000.0,
+        quote_volume=1000000.0,
+    )
+    exchange.get_tickers_batch.return_value = {
+        "BTC/USDT": exchange.get_ticker.return_value
+    }
+    ohlcv_bullish = []
+    p = 100.0
+    for i in range(61):
+        p += 2.0 if i % 2 == 0 else -1.0
+        ohlcv_bullish.append([i * 3600000.0, p - 0.5, p + 1.0, p - 1.0, p, 50.0])
+    exchange.get_ohlcv.return_value = ohlcv_bullish
+
+    preview = OrderPreview(
+        symbol="BTC/USDT",
+        side="buy",
+        order_type="market",
+        amount=0.001,
+        limit_price=None,
+        reference_price=60000.0,
+        estimated_total=60.0,
+        quote_currency="USDT",
+    )
+    order_result = OrderResult(
+        order_id="888",
+        symbol="BTC/USDT",
+        side="buy",
+        order_type="market",
+        status="closed",
+        amount=0.001,
+        filled=0.001,
+        average_price=60000.0,
+        cost=60.0,
+    )
+    exchange.preview_order.return_value = preview
+    exchange.place_order.return_value = order_result
+
+    handlers = BotHandlers(settings, exchange, PendingOrderStore(), storage)
+
+    # /menu renders dashboard with watchlist buttons
+    u_menu, r_menu = _make_message_update(100)
+    await handlers.menu(u_menu, SimpleNamespace(args=[]))
+    assert "Trading Dashboard" in r_menu.call_args.args[0]
+    assert r_menu.call_args.kwargs["reply_markup"] is not None
+
+    # /ta computes pure-Python indicators
+    u_ta, r_ta = _make_message_update(100)
+    await handlers.ta(u_ta, SimpleNamespace(args=["BTC", "1h"]))
+    assert "Technical Analysis" in r_ta.call_args.args[0]
+    assert "BULLISH" in r_ta.call_args.args[0]
+
+    # /alert, /sltp, /dca, /strat persist to SQLite
+    u_alt, r_alt = _make_message_update(100)
+    await handlers.alert(u_alt, SimpleNamespace(args=["BTC", "above", "65000"]))
+    assert "Price Alert" in r_alt.call_args.args[0]
+    assert len(storage.list_alerts(100)) == 1
+
+    u_sl, r_sl = _make_message_update(100)
+    await handlers.sltp(u_sl, SimpleNamespace(args=["BTC", "0.001", "55000", "70000"]))
+    assert "SL/TP Rule" in r_sl.call_args.args[0]
+    assert len(storage.list_sl_tp(100)) == 1
+
+    u_dca, r_dca = _make_message_update(100)
+    await handlers.dca(u_dca, SimpleNamespace(args=["add", "BTC", "25", "1d"]))
+    assert "DCA Plan" in r_dca.call_args.args[0]
+    assert len(storage.list_dca(100)) == 1
+
+    u_str, r_str = _make_message_update(100)
+    await handlers.strat(u_str, SimpleNamespace(args=["grid", "BTC", "55000", "65000", "5", "25"]))
+    assert "Grid Strategy" in r_str.call_args.args[0]
+    assert len(storage.list_strategies(100)) == 1
+
+    # /pause & /resume toggle storage flag
+    u_p, _ = _make_message_update(100)
+    await handlers.pause(u_p, SimpleNamespace(args=[]))
+    assert storage.is_trading_paused() is True
+    u_r, _ = _make_message_update(100)
+    await handlers.resume(u_r, SimpleNamespace(args=[]))
+    assert storage.is_trading_paused() is False
+
+    # Confirming /buy logs trade to journal and /pnl reports it
+    u_b, r_b = _make_message_update(100)
+    await handlers.buy(u_b, SimpleNamespace(args=["BTC", "60usdt"]))
+    cb_data = r_b.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    cb_u, _ = _make_callback_update(100, cb_data)
+    await handlers.on_callback(cb_u, SimpleNamespace())
+    assert len(storage.list_journal(100)) == 1
+
+    u_pnl, r_pnl = _make_message_update(100)
+    await handlers.pnl(u_pnl, SimpleNamespace(args=[]))
+    assert "PnL Report" in r_pnl.call_args.args[0]
+    storage.close()
+
+
+async def test_ai_command_and_callback() -> None:
+    settings = Settings(
+        _env_file=None,
+        ALLOWED_USER_IDS="100",
+        CF_ANALYZER_URL="https://example.workers.dev",
+    )
+    storage = BotStorage(":memory:")
+    exchange = AsyncMock(spec=BinanceService)
+    exchange.normalize_symbol.return_value = "BTC/USDT"
+    exchange.get_ticker.return_value = TickerInfo(
+        symbol="BTC/USDT",
+        last=50000.0,
+        bid=49995.0,
+        ask=50005.0,
+        percentage=1.0,
+        high=51000.0,
+        low=49000.0,
+        quote_volume=500000.0,
+    )
+    exchange.get_orderbook_summary.return_value = OrderBookSummary(
+        symbol="BTC/USDT",
+        bids=[(49995.0, 2.0)],
+        asks=[(50005.0, 1.5)],
+        spread_abs=10.0,
+        spread_pct=0.02,
+        bid_volume=2.0,
+        ask_volume=1.5,
+    )
+    ohlcv = []
+    p = 100.0
+    for i in range(61):
+        p += 2.0 if i % 2 == 0 else -1.0
+        ohlcv.append([i * 3600000.0, p - 0.5, p + 1.0, p - 1.0, p, 50.0])
+    exchange.get_ohlcv.return_value = ohlcv
+
+    ai_analyzer = AsyncMock(spec=CloudflareAiAnalyzer)
+    ai_analyzer.analyze.return_value = AiMarketAnalysis(
+        symbol="BTC/USDT",
+        timeframe="1h",
+        model="@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        verdict="BUY",
+        confidence=78,
+        regime="Bullish Trend",
+        summary="Strong upward momentum.",
+        support=49000.0,
+        resistance=51500.0,
+        invalidation=48500.0,
+        bias="Bullish",
+        entry_zone="49800-50100",
+        stop_loss="48500",
+        take_profit="51500",
+        risks=["Volatility spike"],
+        answer="Yes, trend favors upside.",
+    )
+
+    handlers = BotHandlers(settings, exchange, PendingOrderStore(), storage, ai_analyzer)
+
+    # /ai BTC should I buy now? -> defaults timeframe to 1h and passes question
+    u_q, r_q = _make_message_update(100)
+    await handlers.ai(u_q, SimpleNamespace(args=["BTC", "should", "I", "buy", "now?"]))
+    assert ai_analyzer.analyze.call_args.kwargs["timeframe"] == "1h"
+    assert ai_analyzer.analyze.call_args.kwargs["question"] == "should I buy now?"
+    assert "AI Market Analyzer" in r_q.call_args.args[0]
+
+    # /ai BTC 4h -> explicit timeframe
+    u_tf, _ = _make_message_update(100)
+    await handlers.ai(u_tf, SimpleNamespace(args=["BTC", "4h"]))
+    assert ai_analyzer.analyze.call_args.kwargs["timeframe"] == "4h"
+
+    # Inline callback ai:BTCUSDT:4h edits status then edits final result
+    cb_ai, query_ai = _make_callback_update(100, "ai:BTCUSDT:4h")
+    await handlers.on_callback(cb_ai, SimpleNamespace())
+    assert query_ai.edit_message_text.await_count == 2
+    assert "AI Market Analyzer" in query_ai.edit_message_text.call_args.args[0]
+    storage.close()
+
+
+async def test_submenus_reply_keyboard_and_ea_trade_flow() -> None:
+    settings = Settings(
+        _env_file=None,
+        ALLOWED_USER_IDS="100",
+        BINANCE_API_KEY="k",
+        BINANCE_API_SECRET="s",
+        MAX_ORDER_USDT=500.0,
+        CF_ANALYZER_URL="https://example.workers.dev",
+    )
+    storage = BotStorage(":memory:")
+    exchange = AsyncMock(spec=BinanceService)
+    exchange.normalize_symbol.return_value = "BTC/USDT"
+    exchange.get_free_balance.return_value = 250.0
+    exchange.get_ticker.return_value = TickerInfo(
+        symbol="BTC/USDT",
+        last=50000.0,
+        bid=49995.0,
+        ask=50005.0,
+        percentage=2.0,
+        high=51000.0,
+        low=48000.0,
+        quote_volume=500000.0,
+    )
+    exchange.get_tickers_batch.return_value = {"BTC/USDT": exchange.get_ticker.return_value}
+    exchange.get_orderbook_summary.return_value = OrderBookSummary(
+        symbol="BTC/USDT",
+        bids=[(49995.0, 2.0)],
+        asks=[(50005.0, 1.5)],
+        spread_abs=10.0,
+        spread_pct=0.02,
+        bid_volume=2.0,
+        ask_volume=1.5,
+    )
+    ohlcv = []
+    p = 100.0
+    for i in range(61):
+        p += 2.0 if i % 2 == 0 else -1.0
+        ohlcv.append([i * 3600000.0, p - 0.5, p + 1.0, p - 1.0, p, 50.0])
+    exchange.get_ohlcv.return_value = ohlcv
+    exchange.preview_order.return_value = OrderPreview(
+        symbol="BTC/USDT",
+        side="buy",
+        order_type="market",
+        amount=0.001,
+        limit_price=None,
+        reference_price=50000.0,
+        estimated_total=50.0,
+        quote_currency="USDT",
+    )
+    exchange.execute_market_order_usdt.return_value = OrderResult(
+        order_id="444",
+        symbol="BTC/USDT",
+        side="buy",
+        order_type="market",
+        status="closed",
+        amount=0.001,
+        filled=0.001,
+        average_price=50000.0,
+        cost=50.0,
+    )
+
+    ai_analyzer = AsyncMock(spec=CloudflareAiAnalyzer)
+    ai_analyzer.analyze.return_value = AiMarketAnalysis(
+        symbol="BTC/USDT",
+        timeframe="1h",
+        model="@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        verdict="BUY",
+        confidence=80,
+        regime="Oversold Dip",
+        summary="Price dipped into support and buyers are returning.",
+        support=48500.0,
+        resistance=53000.0,
+        invalidation=48000.0,
+        bias="Buy",
+        entry_zone="49800-50200",
+        stop_loss="48500",
+        take_profit="53000",
+        risks=["Sudden dip"],
+        answer=None,
+        ea_proposal=EaProposal(
+            action="BUY",
+            suggested_usdt=50.0,
+            stop_loss_price=48500.0,
+            take_profit_price=53000.0,
+            trailing_stop_pct=4.0,
+            reason="Good risk-to-reward near support.",
+        ),
+    )
+
+    handlers = BotHandlers(settings, exchange, PendingOrderStore(), storage, ai_analyzer)
+
+    # 1. Persistent bottom keyboard tap -> Expert Advisor submenu
+    reply_text = AsyncMock()
+    u_btn = SimpleNamespace(
+        effective_user=SimpleNamespace(id=100, username="tester"),
+        effective_chat=SimpleNamespace(id=100),
+        effective_message=SimpleNamespace(text="🤖 Expert Advisor", reply_text=reply_text),
+        callback_query=None,
+    )
+    await handlers.on_menu_button(u_btn, SimpleNamespace())
+    assert "Expert Advisor" in reply_text.call_args.args[0]
+
+    # 2. Submenu navigation sub:markets
+    cb_mkt, q_mkt = _make_callback_update(100, "sub:markets")
+    await handlers.on_callback(cb_mkt, SimpleNamespace())
+    assert "Markets &amp; Charts" in q_mkt.edit_message_text.call_args.args[0]
+
+    # 3. /ea BTC -> 1-tap Buy + SL/TP -> Confirm -> executes order & arms SlTpRule
+    u_ea, r_ea = _make_message_update(100)
+    await handlers.ea(u_ea, SimpleNamespace(args=["BTC"]))
+    ea_markup = r_ea.call_args.kwargs["reply_markup"]
+    eabuy_cb = ea_markup.inline_keyboard[0][0].callback_data
+    assert eabuy_cb.startswith("eabuy:")
+
+    cb_prev, q_prev = _make_callback_update(100, eabuy_cb)
+    await handlers.on_callback(cb_prev, SimpleNamespace())
+    confirm_cb = q_prev.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    assert confirm_cb.startswith("eaok:")
+
+    cb_ok, q_ok = _make_callback_update(100, confirm_cb)
+    await handlers.on_callback(cb_ok, SimpleNamespace())
+    exchange.execute_market_order_usdt.assert_awaited_once_with("BTC/USDT", "buy", 50.0)
+    assert "Safety Rule" in q_ok.edit_message_text.call_args.args[0]
+    assert len(storage.list_sl_tp(100, active_only=True)) == 1
+    assert storage.list_journal(100)[0].source == "ea"
+    storage.close()
