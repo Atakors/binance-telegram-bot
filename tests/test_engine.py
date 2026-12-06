@@ -263,7 +263,7 @@ async def test_autonomous_ea_strategy() -> None:
     async def notify(chat_id: int, text: str) -> None:
         notifications.append((chat_id, text))
 
-    storage.add_strategy(
+    ea_strat = storage.add_strategy(
         1,
         10,
         "ea",
@@ -339,4 +339,32 @@ async def test_autonomous_ea_strategy() -> None:
     assert rules[0].trailing_pct == 4.0
     assert "Expert Advisor Signal" in notifications[0][1]
     assert "Safety Rule" in notifications[0][1]
+
+    # Notify-only EA deduplicates repeated signals within 2% price band
+    storage.delete_strategy(ea_strat.id, 1)
+    notifications.clear()
+    notify_strat = storage.add_strategy(
+        1,
+        10,
+        "ea",
+        "ETH/USDT",
+        "1h",
+        {"usdt_amount": 50.0, "min_confidence": 70, "interval_minutes": 60},
+        auto_trade=False,
+    )
+    exchange.get_ticker.return_value = _ticker("ETH/USDT", 2500.0)
+    exchange.get_tickers_batch.return_value = {"BTC/USDT": _ticker("BTC/USDT", 50000.0)}
+    await engine.run_tick(now=10000.0)
+    assert len(notifications) == 1
+
+    # Second tick 1h later at +0.5% price -> suppressed!
+    exchange.get_ticker.return_value = _ticker("ETH/USDT", 2512.0)
+    await engine.run_tick(now=14000.0)
+    assert len(notifications) == 1
+
+    # Third tick 1h later at +3% price -> fires!
+    exchange.get_ticker.return_value = _ticker("ETH/USDT", 2600.0)
+    await engine.run_tick(now=18000.0)
+    assert len(notifications) == 2
+    storage.delete_strategy(notify_strat.id, 1)
     storage.close()

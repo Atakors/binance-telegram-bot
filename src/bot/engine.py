@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
-from bot.ai_analyzer import CloudflareAiAnalyzer
+from bot.ai_analyzer import CloudflareAiAnalyzer, gather_ai_market_context
 from bot.config import Settings
 from bot.exchange import BinanceService, ExchangeError
 from bot.formatting import esc, fmt_num, format_daily_digest
@@ -453,42 +453,28 @@ class AutomationEngine:
             return
 
         try:
-            ticker, candles, orderbook = await asyncio.gather(
-                self._exchange.get_ticker(strat.symbol),
-                self._exchange.get_ohlcv(strat.symbol, timeframe=strat.timeframe, limit=100),
-                self._exchange.get_orderbook_summary(strat.symbol, depth=5),
+            ctx_snap = await gather_ai_market_context(
+                settings=self._settings,
+                exchange=self._exchange,
+                storage=self._storage,
+                user_id=strat.user_id,
+                symbol=strat.symbol,
+                timeframe=strat.timeframe,
+                now=now,
             )
-            ta = analyze_ohlcv(strat.symbol, strat.timeframe, candles)
+            ticker = ctx_snap.ticker
             base_asset = strat.symbol.split("/")[0]
-            free_base = (
-                await self._exchange.get_free_balance(base_asset)
-                if self._settings.has_binance_credentials
-                else 0.0
-            )
-            free_usdt = (
-                await self._exchange.get_free_balance("USDT")
-                if self._settings.has_binance_credentials
-                else 0.0
-            )
-            active_rules = [
-                r
-                for r in self._storage.list_sl_tp(strat.user_id, active_only=True)
-                if r.symbol == strat.symbol
-            ]
+            free_base = ctx_snap.free_base
             ai_res = await self._ai_analyzer.analyze(
                 symbol=strat.symbol,
                 timeframe=strat.timeframe,
                 ticker=ticker,
-                ta=ta,
-                orderbook=orderbook,
-                recent_closes=[float(c[4]) for c in candles[-20:]],
-                portfolio_context={
-                    "free_base": free_base,
-                    "free_usdt": free_usdt,
-                    "max_order_usdt": self._settings.max_order_usdt,
-                    "has_active_sltp": bool(active_rules),
-                    "mode": self._settings.binance_mode,
-                },
+                ta=ctx_snap.ta,
+                orderbook=ctx_snap.orderbook,
+                recent_closes=ctx_snap.recent_closes,
+                portfolio_context=ctx_snap.portfolio_context,
+                market_structure=ctx_snap.market_structure,
+                multi_timeframe=ctx_snap.multi_timeframe,
             )
         except Exception as exc:
             logger.debug("EA evaluation failed for #%d %s: %s", strat.id, strat.symbol, exc)
@@ -506,6 +492,22 @@ class AutomationEngine:
             return
         if ai_res.confidence < min_conf:
             return
+
+        will_auto_trade = strat.auto_trade and not self.is_paused()
+        if not will_auto_trade:
+            last_act = strat.params.get("last_notified_action")
+            last_px = strat.params.get("last_notified_price")
+            if (
+                last_act == proposal.action
+                and isinstance(last_px, (int, float))
+                and last_px > 0
+                and abs(ticker.last - float(last_px)) / float(last_px) < 0.02
+            ):
+                return
+            updated_params = dict(strat.params)
+            updated_params["last_notified_action"] = proposal.action
+            updated_params["last_notified_price"] = ticker.last
+            self._storage.update_strategy_state(strat.id, params=updated_params)
 
         emoji = "🟢" if proposal.action == "BUY" else "🔴"
         msg_lines = [

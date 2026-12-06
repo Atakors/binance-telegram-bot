@@ -2,7 +2,18 @@
 
 import pytest
 
-from bot.indicators import analyze_ohlcv, atr, bollinger_bands, ema, macd, rsi, sma
+from bot.indicators import (
+    analyze_ohlcv,
+    atr,
+    bollinger_bands,
+    compute_market_structure,
+    ema,
+    higher_and_lower_timeframes,
+    macd,
+    rsi,
+    sma,
+    summarize_timeframe,
+)
 
 
 def test_sma_and_ema() -> None:
@@ -61,3 +72,26 @@ def test_macd_bollinger_atr_and_analyze() -> None:
 
     with pytest.raises(ValueError, match="at least 35 candles"):
         analyze_ohlcv("BTC/USDT", "1h", candles[:20])
+
+
+def test_market_structure_and_multi_timeframe() -> None:
+    assert higher_and_lower_timeframes("1h") == ("15m", "4h")
+    assert higher_and_lower_timeframes("1d") == ("4h", "1w")
+
+    candles = [
+        [i * 3600000.0, 100.0 + i, 102.0 + i, 99.0 + i, 101.0 + i, 50.0]
+        for i in range(40)
+    ]
+    # Last candle has 2x volume spike
+    candles[-1][5] = 100.0
+    struct = compute_market_structure(candles)
+    assert struct["volume_ratio"] > 1.8
+    assert struct["swing_high_20"] >= candles[-1][2]
+    assert struct["swing_low_20"] <= candles[-1][3]
+    assert struct["bb_position_pct"] is not None
+    assert len(struct["last_5_candles"]) == 5
+
+    tf_sum = summarize_timeframe("BTC/USDT", "4h", candles)
+    assert tf_sum is not None
+    assert tf_sum["timeframe"] == "4h"
+    assert summarize_timeframe("BTC/USDT", "1w", candles[:10]) is None

@@ -7,7 +7,7 @@
     "binding": "AI"
   },
   "vars": {
-    "AI_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    "AI_MODEL": "@cf/google/gemma-4-26b-a4b-it"
   },
   "observability": {
     "enabled": true,

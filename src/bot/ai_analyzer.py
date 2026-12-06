@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from bot.config import Settings
-from bot.exchange import OrderBookSummary, TickerInfo
-from bot.indicators import TechnicalAnalysis
+from bot.exchange import BinanceService, ExchangeError, OrderBookSummary, TickerInfo
+from bot.indicators import (
+    TechnicalAnalysis,
+    analyze_ohlcv,
+    compute_market_structure,
+    higher_and_lower_timeframes,
+    summarize_timeframe,
+)
+
+if TYPE_CHECKING:
+    from bot.storage import BotStorage
 
 
 class AiAnalyzerError(Exception):
@@ -49,6 +60,9 @@ class AiMarketAnalysis:
     risks: list[str]
     answer: str | None
     ea_proposal: EaProposal | None = None
+    bull_case: str | None = None
+    bear_case: str | None = None
+    risk_reward: str | None = None
 
 
 class CloudflareAiAnalyzer:
@@ -122,6 +136,8 @@ class CloudflareAiAnalyzer:
         recent_closes: list[float],
         question: str | None = None,
         portfolio_context: dict[str, Any] | None = None,
+        market_structure: dict[str, Any] | None = None,
+        multi_timeframe: dict[str, Any] | None = None,
     ) -> AiMarketAnalysis:
         """Send market indicators & optional portfolio context to Cloudflare Workers AI."""
         base = self._get_base_url()
@@ -167,6 +183,8 @@ class CloudflareAiAnalyzer:
                 else None
             ),
             "recent_closes": [float(c) for c in recent_closes[-20:]],
+            "market_structure": market_structure,
+            "multi_timeframe": multi_timeframe,
             "portfolio_context": portfolio_context,
             "question": question,
         }
@@ -223,6 +241,9 @@ class CloudflareAiAnalyzer:
             risks=[str(r) for r in (analysis.get("risks") or []) if r],
             answer=str(analysis["answer"]) if analysis.get("answer") else None,
             ea_proposal=ea_proposal,
+            bull_case=str(analysis["bull_case"]) if analysis.get("bull_case") else None,
+            bear_case=str(analysis["bear_case"]) if analysis.get("bear_case") else None,
+            risk_reward=str(analysis["risk_reward"]) if analysis.get("risk_reward") else None,
         )
 
 
@@ -233,3 +254,178 @@ def _opt_float(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+@dataclass(frozen=True)
+class AiContextSnapshot:
+    """Bundled market, multi-timeframe, structure, and portfolio context for AI analysis."""
+
+    ticker: TickerInfo
+    ta: TechnicalAnalysis
+    orderbook: OrderBookSummary | None
+    recent_closes: list[float]
+    market_structure: dict[str, Any]
+    multi_timeframe: dict[str, Any]
+    portfolio_context: dict[str, Any] | None
+    free_base: float
+    free_usdt: float
+
+
+async def gather_ai_market_context(
+    settings: Settings,
+    exchange: BinanceService,
+    storage: BotStorage,
+    user_id: int | None,
+    symbol: str,
+    timeframe: str,
+    now: float | None = None,
+) -> AiContextSnapshot:
+    """Fetch primary + multi-timeframe market data and enrich with user journal PnL."""
+    lower_tf, higher_tf = higher_and_lower_timeframes(timeframe)
+
+    tasks: list[Any] = [
+        exchange.get_ticker(symbol),
+        exchange.get_ohlcv(symbol, timeframe=timeframe, limit=100),
+        exchange.get_orderbook_summary(symbol, depth=5),
+    ]
+    tf_keys: list[str] = []
+    if lower_tf != timeframe:
+        tf_keys.append("lower")
+        tasks.append(exchange.get_ohlcv(symbol, timeframe=lower_tf, limit=60))
+    if higher_tf != timeframe:
+        tf_keys.append("higher")
+        tasks.append(exchange.get_ohlcv(symbol, timeframe=higher_tf, limit=60))
+
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    ticker_res, candles_res, book_res = results[0], results[1], results[2]
+
+    if isinstance(ticker_res, BaseException):
+        raise ticker_res
+    if isinstance(candles_res, BaseException):
+        raise candles_res
+
+    ticker: TickerInfo = ticker_res
+    candles: list[list[float]] = candles_res
+    orderbook: OrderBookSummary | None = (
+        None if isinstance(book_res, BaseException) else book_res
+    )
+
+    ta = analyze_ohlcv(symbol, timeframe, candles)
+    market_structure = compute_market_structure(candles)
+    recent_closes = [float(c[4]) for c in candles[-20:]]
+
+    tf_summaries: dict[str, Any] = {}
+    for idx, key in enumerate(tf_keys):
+        tf_name = lower_tf if key == "lower" else higher_tf
+        raw_tf = results[3 + idx]
+        if not isinstance(raw_tf, BaseException) and raw_tf:
+            try:
+                summary = summarize_timeframe(symbol, tf_name, raw_tf)
+                if summary is not None:
+                    tf_summaries[key] = summary
+            except ValueError:
+                pass
+
+    biases = [
+        tf_summaries["lower"]["bias"] if "lower" in tf_summaries else None,
+        ta.trend_bias,
+        tf_summaries["higher"]["bias"] if "higher" in tf_summaries else None,
+    ]
+    present_biases = [b for b in biases if b is not None]
+    if present_biases and all(b == "BULLISH" for b in present_biases):
+        alignment = "ALL_BULLISH"
+    elif present_biases and all(b == "BEARISH" for b in present_biases):
+        alignment = "ALL_BEARISH"
+    else:
+        alignment = "CONFLICTING"
+
+    multi_timeframe: dict[str, Any] = {
+        "primary": {
+            "timeframe": timeframe,
+            "bias": ta.trend_bias,
+            "rsi_14": round(ta.rsi_14, 1),
+        },
+        "alignment": alignment,
+    }
+    if "lower" in tf_summaries:
+        multi_timeframe["lower"] = tf_summaries["lower"]
+    if "higher" in tf_summaries:
+        multi_timeframe["higher"] = tf_summaries["higher"]
+
+    base_asset = symbol.split("/")[0]
+    free_base = 0.0
+    free_usdt = 0.0
+    portfolio_context: dict[str, Any] | None = None
+
+    if user_id is not None:
+        if settings.has_binance_credentials:
+            try:
+                free_base, free_usdt = await asyncio.gather(
+                    exchange.get_free_balance(base_asset),
+                    exchange.get_free_balance("USDT"),
+                )
+            except ExchangeError:
+                pass
+
+        active_rules = [
+            {
+                "stop_loss": r.stop_loss,
+                "take_profit": r.take_profit,
+                "trailing_pct": r.trailing_pct,
+                "highest_price": r.highest_price,
+            }
+            for r in storage.list_sl_tp(user_id, active_only=True)
+            if r.symbol == symbol
+        ]
+
+        pnl = storage.compute_pnl(user_id, {symbol: ticker.last})
+        sym_pnl = next((s for s in pnl.symbols if s.symbol == symbol), None)
+
+        ts_now = time.time() if now is None else now
+        recent_trades = [
+            {
+                "side": j.side,
+                "amount": j.amount,
+                "price": j.price,
+                "source": j.source,
+                "minutes_ago": max(0, round((ts_now - j.created_at) / 60.0, 1)),
+            }
+            for j in storage.list_journal(user_id, limit=30)
+            if j.symbol == symbol
+        ][:3]
+
+        portfolio_context = {
+            "free_base": free_base,
+            "free_usdt": free_usdt,
+            "max_order_usdt": settings.max_order_usdt,
+            "has_active_sltp": bool(active_rules),
+            "active_sltp": active_rules,
+            "open_qty": round(sym_pnl.open_qty, 8) if sym_pnl else 0.0,
+            "avg_entry_price": (
+                round(sym_pnl.avg_entry_price, 6)
+                if sym_pnl and sym_pnl.avg_entry_price is not None
+                else None
+            ),
+            "unrealized_pnl_usdt": (
+                round(sym_pnl.unrealized_pnl, 2)
+                if sym_pnl and sym_pnl.unrealized_pnl is not None
+                else None
+            ),
+            "realized_pnl_usdt": (
+                round(sym_pnl.realized_pnl, 2) if sym_pnl else 0.0
+            ),
+            "recent_trades": recent_trades,
+            "mode": settings.binance_mode,
+        }
+
+    return AiContextSnapshot(
+        ticker=ticker,
+        ta=ta,
+        orderbook=orderbook,
+        recent_closes=recent_closes,
+        market_structure=market_structure,
+        multi_timeframe=multi_timeframe,
+        portfolio_context=portfolio_context,
+        free_base=free_base,
+        free_usdt=free_usdt,
+    )

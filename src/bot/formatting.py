@@ -666,6 +666,13 @@ def format_ai_analysis(analysis: AiMarketAnalysis) -> str:
     if analysis.answer:
         lines.extend(["", f"<b>Direct Answer:</b>\n{esc(analysis.answer)}"])
 
+    if analysis.bull_case or analysis.bear_case:
+        lines.extend(["", "<b>⚖️ Both Sides:</b>"])
+        if analysis.bull_case:
+            lines.append(f"• 🟢 Buyers' Case: {esc(analysis.bull_case)}")
+        if analysis.bear_case:
+            lines.append(f"• 🔴 Sellers' Case: {esc(analysis.bear_case)}")
+
     if analysis.ea_proposal is not None:
         ea = analysis.ea_proposal
         lines.extend(["", "<b>Expert Advisor Plan:</b>"])
@@ -677,6 +684,8 @@ def format_ai_analysis(analysis: AiMarketAnalysis) -> str:
         lines.append(f"• Suggested Move: <b>{esc(ea.action)}</b>{size_part}")
         if ea.reason:
             lines.append(f"• Why: {esc(ea.reason)}")
+        if analysis.risk_reward:
+            lines.append(f"• 🎯 Risk vs. Reward: <code>{esc(analysis.risk_reward)}</code>")
         risk_bits: list[str] = []
         if ea.stop_loss_price is not None:
             risk_bits.append(f"Safety Floor: <code>${esc(fmt_num(ea.stop_loss_price))}</code>")

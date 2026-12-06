@@ -24,6 +24,7 @@ from bot.ai_analyzer import (
     AiMarketAnalysis,
     CloudflareAiAnalyzer,
     EaProposal,
+    gather_ai_market_context,
 )
 from bot.config import Settings
 from bot.exchange import SUPPORTED_TIMEFRAMES, BinanceService, ExchangeError
@@ -274,48 +275,28 @@ class BotHandlers:
                 "Cloudflare AI Analyzer is not configured. Set CF_ANALYZER_URL in .env."
             )
         symbol = self._exchange.normalize_symbol(raw_symbol)
-        ticker, candles, orderbook = await asyncio.gather(
-            self._exchange.get_ticker(symbol),
-            self._exchange.get_ohlcv(symbol, timeframe=timeframe, limit=100),
-            self._exchange.get_orderbook_summary(symbol, depth=5),
+        ctx_snap = await gather_ai_market_context(
+            settings=self._settings,
+            exchange=self._exchange,
+            storage=self._storage,
+            user_id=user_id,
+            symbol=symbol,
+            timeframe=timeframe,
         )
-        ta = analyze_ohlcv(symbol, timeframe, candles)
-        recent_closes = [float(c[4]) for c in candles[-20:]]
-
         base_asset = symbol.split("/")[0]
-        free_base = 0.0
-        free_usdt = 0.0
-        portfolio_context: dict | None = None
-        if user_id is not None:
-            if self._settings.has_binance_credentials:
-                try:
-                    free_base, free_usdt = await asyncio.gather(
-                        self._exchange.get_free_balance(base_asset),
-                        self._exchange.get_free_balance("USDT"),
-                    )
-                except ExchangeError:
-                    pass
-            has_sltp = any(
-                r.symbol == symbol
-                for r in self._storage.list_sl_tp(user_id, active_only=True)
-            )
-            portfolio_context = {
-                "free_base": free_base,
-                "free_usdt": free_usdt,
-                "max_order_usdt": self._settings.max_order_usdt,
-                "has_active_sltp": has_sltp,
-                "mode": self._settings.binance_mode,
-            }
+        free_base = ctx_snap.free_base
 
         ai_res = await self._ai_analyzer.analyze(
             symbol=symbol,
             timeframe=timeframe,
-            ticker=ticker,
-            ta=ta,
-            orderbook=orderbook,
-            recent_closes=recent_closes,
+            ticker=ctx_snap.ticker,
+            ta=ctx_snap.ta,
+            orderbook=ctx_snap.orderbook,
+            recent_closes=ctx_snap.recent_closes,
             question=question,
-            portfolio_context=portfolio_context,
+            portfolio_context=ctx_snap.portfolio_context,
+            market_structure=ctx_snap.market_structure,
+            multi_timeframe=ctx_snap.multi_timeframe,
         )
         compact = symbol.replace("/", "")
         rows: list[list[InlineKeyboardButton]] = []
@@ -328,7 +309,7 @@ class BotHandlers:
                 chat_id=chat_id or user_id,
                 symbol=symbol,
                 proposal=ai_res.ea_proposal,
-                ref_price=ticker.last,
+                ref_price=ctx_snap.ticker.last,
                 free_base=free_base,
                 expires_at=time.monotonic() + 120.0,
             )

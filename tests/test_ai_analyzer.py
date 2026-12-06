@@ -93,6 +93,9 @@ async def test_ai_analyzer_health_and_analyze() -> None:
                         },
                         "risks": ["Resistance near 51.2k"],
                         "answer": "Momentum looks healthy <with room to run>.",
+                        "bull_case": "Volume is 1.6x average above $49,800.",
+                        "bear_case": "Sellers defended $51,200 twice.",
+                        "risk_reward": "Risk $1 to make $2.10",
                         "ea_proposal": {
                             "action": "BUY",
                             "suggested_usdt": 50.0,
@@ -127,20 +130,29 @@ async def test_ai_analyzer_health_and_analyze() -> None:
             [49500.0, 50000.0],
             question="Is momentum healthy?",
             portfolio_context={"free_usdt": 500.0, "max_order_usdt": 200.0},
+            market_structure={"volume_ratio": 1.6, "bb_position_pct": 65.0},
+            multi_timeframe={"alignment": "ALL_BULLISH"},
         )
 
     assert seen_headers == ["Bearer secret-token"]
     assert seen_bodies[0]["question"] == "Is momentum healthy?"
     assert seen_bodies[0]["portfolio_context"]["free_usdt"] == 500.0
+    assert seen_bodies[0]["market_structure"]["volume_ratio"] == 1.6
+    assert seen_bodies[0]["multi_timeframe"]["alignment"] == "ALL_BULLISH"
     assert result.verdict == "BUY"
     assert result.confidence == 74
     assert result.support == 49000.0
+    assert result.bull_case is not None
+    assert result.bear_case is not None
+    assert result.risk_reward == "Risk $1 to make $2.10"
     assert result.ea_proposal is not None
     assert result.ea_proposal.action == "BUY"
     assert result.ea_proposal.suggested_usdt == 50.0
 
     html_msg = format_ai_analysis(result)
     assert "BUY" in html_msg
+    assert "Both Sides:" in html_msg
+    assert "Risk vs. Reward" in html_msg
     assert "Expert Advisor Plan" in html_msg
     assert "&lt;with room to run&gt;" in html_msg
     assert "Not financial advice." in html_msg

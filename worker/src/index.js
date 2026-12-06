@@ -1,38 +1,46 @@
 /**
- * Cloudflare Worker: Simple-English Crypto Expert Advisor powered by Workers AI.
+ * Cloudflare Worker: Reasoning Crypto Expert Advisor powered by Workers AI (Gemma 4 + Llama fallback).
  *
  * Routes:
  *   GET  /health  -> service and model status
- *   POST /analyze -> plain-English market analysis + Expert Advisor trade proposal
+ *   POST /analyze -> multi-timeframe, position-aware plain-English analysis + EA proposal
  */
 
-const DEFAULT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+const DEFAULT_MODEL = "@cf/google/gemma-4-26b-a4b-it";
+const FALLBACK_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 
-const SYSTEM_PROMPT = `You are a friendly, disciplined Crypto Expert Advisor speaking to a regular trader.
-Write ALL prose strictly in SIMPLE, EVERYDAY ENGLISH that anyone can understand immediately.
-- Explain what prices and momentum are actually doing in plain words (for example: "buyers are stepping in", "price has dropped fast and looks stretched", "safety floor", "target ceiling").
-- NEVER drop unexplained technical jargon like "MACD histogram divergence", "Bollinger Band standard deviation", or "ATR multiplier". If you mention a number like RSI, explain simply what it means (e.g., "RSI is at 31, which means it has been heavily sold and may bounce").
-- Ground every number strictly in the provided snapshot (ticker, indicators, orderbook, portfolio_context).
-- If portfolio_context is provided, size suggested_usdt safely at or below portfolio_context.max_order_usdt and respect free_usdt / free_base.
+const SYSTEM_PROMPT = `You are a skeptical, disciplined Crypto Expert Advisor speaking to a regular trader.
+Think carefully through ALL the provided numbers before concluding, then write ALL prose strictly in SIMPLE, EVERYDAY ENGLISH.
+
+REQUIRED REASONING RULES:
+1. WEIGH BOTH SIDES: Examine market_structure (volume_ratio, swing_high_20, swing_low_20, bb_position_pct, last_5_candles wicks), orderbook pressure, indicators, and multi_timeframe alignment. Give concrete bull_case and bear_case arguments citing actual numbers.
+2. ANTI-CHASING RULE: If price is stretched near the top of its range (bb_position_pct >= 80 OR dist_to_swing_high_pct <= 0.8) WITHOUT strong buying volume (volume_ratio >= 1.5), do NOT recommend BUY — recommend HOLD (Wait) for a pullback to a specific lower price.
+3. MULTI-TIMEFRAME CHECK: If multi_timeframe shows the higher timeframe disagrees with the primary timeframe (e.g., alignment is "CONFLICTING"), lower your confidence (<= 65) and explain the clash in plain English.
+4. RISK-TO-REWARD CHECK: When proposing a BUY, calculate Reward/Risk = (take_profit_price - current_price) / (current_price - stop_loss_price). If Reward/Risk < 1.5, do NOT propose BUY — propose HOLD instead. State the ratio simply in risk_reward (e.g. "Risk $1 to make $2.10").
+5. POSITION AWARENESS: Check portfolio_context (open_qty, avg_entry_price, unrealized_pnl_usdt, active_sltp, recent_trades). If the trader already holds an open position, advise specifically on managing it (e.g., hold and protect profit, tighten safety floor, take partial profit, or avoid over-sizing).
+6. NO CLICHÉS OR JARGON: NEVER use generic filler like "Price drops below support", "Volatility increases suddenly", "room to move up", or "not too high or too low". NEVER drop unexplained jargon like "MACD histogram divergence" or "ATR multiplier". Every summary sentence, reason, and risk MUST cite specific prices, percentages, or volume ratios from this exact snapshot.
 
 Respond ONLY with a single valid JSON object (no markdown fences, no extra prose) matching this exact schema:
 {
   "verdict": "STRONG_BUY" | "BUY" | "NEUTRAL" | "SELL" | "STRONG_SELL",
   "confidence": <integer 0 to 100>,
-  "regime": "<short 2-4 word plain-English mood, e.g. Oversold Dip, Steady Uptrend, Choppy Sideways>",
-  "summary": "<2-3 short, simple-English sentences explaining what is happening right now>",
+  "regime": "<short 2-4 word plain-English mood, e.g. Stretched Near Ceiling, Oversold Bounce, Conflicting Trend>",
+  "summary": "<2-3 short, simple-English sentences citing exact numbers from this snapshot>",
+  "bull_case": "<1-2 plain-English sentences for why buyers could push price higher, with numbers>",
+  "bear_case": "<1-2 plain-English sentences for why sellers could push price down, with numbers>",
   "key_levels": {
     "support": <number or null>,
     "resistance": <number or null>,
     "invalidation": <number or null>
   },
   "action_plan": {
-    "bias": "<Buy | Sell | Wait & Watch>",
-    "entry_zone": "<plain-English entry price or condition>",
-    "stop_loss": "<plain-English safety exit level>",
-    "take_profit": "<plain-English profit target>"
+    "bias": "<Buy | Sell | Wait for Dip | Manage Open Position>",
+    "entry_zone": "<exact price or wait condition in plain English>",
+    "stop_loss": "<exact safety exit price and why>",
+    "take_profit": "<exact target price and why>"
   },
-  "risks": ["<simple risk 1>", "<simple risk 2>"],
+  "risk_reward": "<plain-English ratio like 'Risk $1 to make $2.20' or 'Wait — poor payoff here'>",
+  "risks": ["<specific risk 1 with concrete price/volume number>", "<specific risk 2 with concrete number>"],
   "answer": "<direct, simple-English answer if the user asked a question, otherwise null>",
   "ea_proposal": {
     "action": "BUY" | "SELL" | "HOLD",
@@ -40,7 +48,7 @@ Respond ONLY with a single valid JSON object (no markdown fences, no extra prose
     "stop_loss_price": <number or null>,
     "take_profit_price": <number or null>,
     "trailing_stop_pct": <number between 1 and 30, or null>,
-    "reason": "<one simple-English sentence explaining why this Expert Advisor plan makes sense>"
+    "reason": "<one simple-English sentence explaining why this exact action makes sense right now>"
   }
 }`;
 
@@ -71,20 +79,29 @@ async function verifyBearer(request, expectedToken) {
   return crypto.subtle.timingSafeEqual(hashA, hashB);
 }
 
-function extractAnalysisJson(aiResult) {
+function getRawModelText(aiResult) {
   const raw =
     aiResult?.response !== undefined
       ? aiResult.response
       : aiResult?.choices?.[0]?.message?.content;
-
   if (raw && typeof raw === "object") {
     return raw;
   }
-  if (typeof raw !== "string") {
+  return typeof raw === "string" ? raw : "";
+}
+
+function extractAnalysisJson(aiResult) {
+  const raw = getRawModelText(aiResult);
+  if (raw && typeof raw === "object") {
+    return raw;
+  }
+  if (typeof raw !== "string" || !raw.trim()) {
     return null;
   }
 
   let text = raw.trim();
+  // Strip <thought>...</thought> reasoning blocks if model emits them inline
+  text = text.replace(/<thought>[\s\S]*?<\/thought>/gi, "").trim();
   if (text.startsWith("```")) {
     text = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
   }
@@ -162,6 +179,8 @@ function normalizeAnalysis(parsed, fallbackText, portfolioContext) {
         fallbackText ||
         "Analysis completed with limited structured output."
     ),
+    bull_case: parsed?.bull_case ? String(parsed.bull_case) : null,
+    bear_case: parsed?.bear_case ? String(parsed.bear_case) : null,
     key_levels: {
       support: toNumOrNull(parsed?.key_levels?.support),
       resistance: toNumOrNull(parsed?.key_levels?.resistance),
@@ -173,6 +192,7 @@ function normalizeAnalysis(parsed, fallbackText, portfolioContext) {
       stop_loss: String(parsed?.action_plan?.stop_loss || "—"),
       take_profit: String(parsed?.action_plan?.take_profit || "—"),
     },
+    risk_reward: parsed?.risk_reward ? String(parsed.risk_reward) : null,
     risks,
     answer:
       parsed?.answer !== undefined && parsed?.answer !== null && parsed?.answer !== ""
@@ -189,6 +209,50 @@ function normalizeAnalysis(parsed, fallbackText, portfolioContext) {
   };
 }
 
+async function runModelWithFallback(env, primaryModel, messages) {
+  let primaryErr = null;
+  try {
+    const aiResult = await env.AI.run(primaryModel, {
+      messages,
+      max_tokens: 1100,
+      temperature: 0.35,
+      chat_template_kwargs: { enable_thinking: false },
+    });
+    const parsed = extractAnalysisJson(aiResult);
+    if (parsed && typeof parsed === "object") {
+      return { modelUsed: primaryModel, parsed, rawText: "" };
+    }
+    primaryErr = new Error("Primary model returned non-JSON output");
+  } catch (err) {
+    primaryErr = err;
+  }
+
+  if (primaryModel !== FALLBACK_MODEL) {
+    console.log(
+      JSON.stringify({
+        event: "primary_model_fallback",
+        primaryModel,
+        fallbackModel: FALLBACK_MODEL,
+        reason: String(primaryErr),
+      })
+    );
+    const fbResult = await env.AI.run(FALLBACK_MODEL, {
+      messages,
+      max_tokens: 900,
+      temperature: 0.3,
+    });
+    const fbParsed = extractAnalysisJson(fbResult);
+    const rawText = getRawModelText(fbResult);
+    return {
+      modelUsed: FALLBACK_MODEL,
+      parsed: fbParsed,
+      rawText: typeof rawText === "string" ? rawText : "",
+    };
+  }
+
+  throw primaryErr;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -199,6 +263,7 @@ export default {
         ok: true,
         service: "binance-market-analyzer",
         model,
+        fallback_model: FALLBACK_MODEL,
         expert_advisor: true,
         auth_required: Boolean(env.ANALYZER_API_KEY),
       });
@@ -233,6 +298,8 @@ export default {
         timeframe,
         ticker: body.ticker || null,
         indicators: body.indicators || null,
+        market_structure: body.market_structure || null,
+        multi_timeframe: body.multi_timeframe || null,
         orderbook: body.orderbook || null,
         recent_closes: Array.isArray(body.recent_closes)
           ? body.recent_closes.slice(-20)
@@ -243,25 +310,19 @@ export default {
 
       const startMs = Date.now();
       try {
-        const aiResult = await env.AI.run(model, {
-          messages: [
-            { role: "system", content: SYSTEM_PROMPT },
-            {
-              role: "user",
-              content: `Analyze this market snapshot and propose a safe Expert Advisor plan:\n${JSON.stringify(userPayload)}`,
-            },
-          ],
-          max_tokens: 800,
-          temperature: 0.2,
-        });
+        const messages = [
+          { role: "system", content: SYSTEM_PROMPT },
+          {
+            role: "user",
+            content: `Carefully weigh this market snapshot, multi-timeframe trend, volume, and trader position:\n${JSON.stringify(userPayload)}`,
+          },
+        ];
 
-        const parsed = extractAnalysisJson(aiResult);
-        const rawText =
-          typeof aiResult?.response === "string"
-            ? aiResult.response
-            : typeof aiResult?.choices?.[0]?.message?.content === "string"
-              ? aiResult.choices[0].message.content
-              : "";
+        const { modelUsed, parsed, rawText } = await runModelWithFallback(
+          env,
+          model,
+          messages
+        );
         const analysis = normalizeAnalysis(
           parsed,
           rawText.slice(0, 400),
@@ -273,7 +334,7 @@ export default {
             event: "analyze_ok",
             symbol,
             timeframe,
-            model,
+            model: modelUsed,
             verdict: analysis.verdict,
             ea_action: analysis.ea_proposal.action,
             latency_ms: Date.now() - startMs,
@@ -282,7 +343,7 @@ export default {
 
         return jsonResponse({
           ok: true,
-          model,
+          model: modelUsed,
           symbol,
           timeframe,
           analysis,
