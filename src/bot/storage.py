@@ -216,6 +216,14 @@ class BotStorage:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS chat_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
             """
         )
         self._conn.commit()
@@ -854,3 +862,77 @@ class BotStorage:
             (json.dumps(data), f"digest:{user_id}"),
         )
         self._conn.commit()
+
+    # ------------------------------------------------------------------
+    # AI Chat History & Mode State
+    # ------------------------------------------------------------------
+    def is_chat_mode(self, user_id: int) -> bool:
+        row = self._conn.execute(
+            "SELECT value FROM kv_state WHERE key = ?", (f"chat_mode:{user_id}",)
+        ).fetchone()
+        return row is not None and row["value"] == "1"
+
+    def set_chat_mode(self, user_id: int, enabled: bool) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO kv_state (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (f"chat_mode:{user_id}", "1" if enabled else "0"),
+        )
+        self._conn.commit()
+
+    def append_chat_message(
+        self,
+        user_id: int,
+        role: Literal["user", "assistant"],
+        content: str,
+        keep_last: int = 20,
+    ) -> None:
+        now = time.time()
+        self._conn.execute(
+            """
+            INSERT INTO chat_history (user_id, role, content, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (user_id, role, content, now),
+        )
+        if keep_last > 0:
+            self._conn.execute(
+                """
+                DELETE FROM chat_history
+                WHERE user_id = ?
+                  AND id NOT IN (
+                      SELECT id FROM chat_history
+                      WHERE user_id = ?
+                      ORDER BY id DESC
+                      LIMIT ?
+                  )
+                """,
+                (user_id, user_id, keep_last),
+            )
+        self._conn.commit()
+
+    def get_chat_history(
+        self, user_id: int, limit: int = 10
+    ) -> list[dict[str, str]]:
+        rows = self._conn.execute(
+            """
+            SELECT role, content FROM chat_history
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (user_id, limit),
+        ).fetchall()
+        return [
+            {"role": str(r["role"]), "content": str(r["content"])}
+            for r in reversed(rows)
+        ]
+
+    def clear_chat_history(self, user_id: int) -> int:
+        cur = self._conn.execute(
+            "DELETE FROM chat_history WHERE user_id = ?", (user_id,)
+        )
+        self._conn.commit()
+        return cur.rowcount

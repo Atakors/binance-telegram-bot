@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -63,6 +64,24 @@ class AiMarketAnalysis:
     bull_case: str | None = None
     bear_case: str | None = None
     risk_reward: str | None = None
+
+
+@dataclass(frozen=True)
+class SuggestedAction:
+    """Optional 1-tap UI action button suggested by the AI copilot."""
+
+    action_type: str
+    symbol: str | None = None
+    usdt: float | None = None
+
+
+@dataclass(frozen=True)
+class ChatReply:
+    """Conversational response from Cloudflare Workers AI /chat."""
+
+    model: str
+    reply: str
+    suggested_action: SuggestedAction | None = None
 
 
 class CloudflareAiAnalyzer:
@@ -244,6 +263,51 @@ class CloudflareAiAnalyzer:
             bull_case=str(analysis["bull_case"]) if analysis.get("bull_case") else None,
             bear_case=str(analysis["bear_case"]) if analysis.get("bear_case") else None,
             risk_reward=str(analysis["risk_reward"]) if analysis.get("risk_reward") else None,
+        )
+
+    async def chat(
+        self,
+        messages: list[dict[str, str]],
+        context: dict[str, Any] | None = None,
+    ) -> ChatReply:
+        """Send multi-turn chat history and live context to Cloudflare Workers AI /chat."""
+        base = self._get_base_url()
+        client = self._get_client()
+        payload: dict[str, Any] = {
+            "messages": messages,
+            "context": context or {},
+        }
+        try:
+            resp = await client.post(
+                f"{base}/chat", json=payload, headers=self._headers()
+            )
+        except httpx.HTTPError as exc:
+            raise AiAnalyzerError(f"Cloudflare AI chat request failed: {exc}") from exc
+
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise AiAnalyzerError(
+                f"Worker returned non-JSON response (HTTP {resp.status_code})"
+            ) from exc
+
+        if resp.status_code != 200 or not body.get("ok"):
+            err_msg = body.get("error") or f"HTTP {resp.status_code}"
+            raise AiAnalyzerError(f"Worker chat error: {err_msg}")
+
+        raw_action = body.get("suggested_action")
+        suggested_action: SuggestedAction | None = None
+        if isinstance(raw_action, dict) and raw_action.get("type"):
+            suggested_action = SuggestedAction(
+                action_type=str(raw_action["type"]).lower(),
+                symbol=str(raw_action["symbol"]) if raw_action.get("symbol") else None,
+                usdt=_opt_float(raw_action.get("usdt")),
+            )
+
+        return ChatReply(
+            model=str(body.get("model") or "workers-ai"),
+            reply=str(body.get("reply") or ""),
+            suggested_action=suggested_action,
         )
 
 
@@ -429,3 +493,263 @@ async def gather_ai_market_context(
         free_base=free_base,
         free_usdt=free_usdt,
     )
+
+
+_CHAT_STOPWORDS = frozenset(
+    {
+        "THE",
+        "AND",
+        "FOR",
+        "ARE",
+        "YOU",
+        "NOT",
+        "BUT",
+        "ALL",
+        "ANY",
+        "CAN",
+        "BUY",
+        "SELL",
+        "HOLD",
+        "NOW",
+        "WHY",
+        "HOW",
+        "WHAT",
+        "WHEN",
+        "WITH",
+        "MY",
+        "IS",
+        "IT",
+        "IN",
+        "ON",
+        "TO",
+        "OF",
+        "AT",
+        "OR",
+        "DO",
+        "IF",
+        "ME",
+        "UP",
+        "SO",
+        "GO",
+        "NO",
+        "YES",
+        "GOOD",
+        "BAD",
+        "BEST",
+        "MORE",
+        "LESS",
+        "STOP",
+        "LOSS",
+        "RISK",
+        "PROFIT",
+        "PRICE",
+        "CHECK",
+        "ABOUT",
+        "SHOULD",
+        "WOULD",
+        "COULD",
+        "THINK",
+        "MARKET",
+        "TRADE",
+        "USDT",
+        "USD",
+        "OPEN",
+        "TIME",
+        "HIGH",
+        "LOW",
+        "NEW",
+        "TOP",
+    }
+)
+
+
+def detect_mentioned_symbol(
+    text: str, exchange: BinanceService, watchlist: list[str]
+) -> str | None:
+    """Find the first valid trading pair mentioned in a user chat message."""
+    tokens = re.findall(r"[A-Za-z0-9/]{2,14}", text or "")
+    watch_by_base = {sym.split("/")[0].upper(): sym for sym in watchlist if "/" in sym}
+
+    for raw in tokens:
+        up = raw.upper()
+        if up in _CHAT_STOPWORDS:
+            continue
+        if up in watch_by_base:
+            return watch_by_base[up]
+
+    for raw in tokens:
+        up = raw.upper()
+        if up in _CHAT_STOPWORDS:
+            continue
+        try:
+            return exchange.normalize_symbol(up)
+        except (ExchangeError, ValueError):
+            continue
+    return None
+
+
+async def gather_chat_context(
+    settings: Settings,
+    exchange: BinanceService,
+    storage: BotStorage,
+    user_id: int,
+    user_message: str,
+) -> dict[str, Any]:
+    """Assemble live portfolio, watchlist, rules, and optional coin TA context for chat."""
+    watchlist = storage.get_watchlist(user_id)
+    tickers = await exchange.get_tickers_batch(watchlist)
+
+    watchlist_summary = [
+        {
+            "symbol": sym,
+            "last": tickers[sym].last,
+            "change_24h_pct": tickers[sym].percentage,
+        }
+        for sym in watchlist
+        if sym in tickers
+    ]
+
+    balances_summary: list[dict[str, Any]] = []
+    total_usdt: float | None = None
+    if settings.has_binance_credentials:
+        try:
+            snapshot = await exchange.get_balances()
+            total_usdt = round(snapshot.total_usdt, 2)
+            balances_summary = [
+                {
+                    "asset": b.asset,
+                    "free": b.free,
+                    "total": b.total,
+                    "usdt_value": round(b.usdt_value, 2)
+                    if b.usdt_value is not None
+                    else None,
+                }
+                for b in snapshot.balances[:10]
+            ]
+        except ExchangeError:
+            pass
+
+    journal = storage.list_journal(user_id, limit=200)
+    journal_syms = sorted({j.symbol for j in journal})
+    missing_syms = [s for s in journal_syms if s not in tickers]
+    if missing_syms:
+        extra_tickers = await exchange.get_tickers_batch(missing_syms)
+        tickers.update(extra_tickers)
+    live_prices = {s: t.last for s, t in tickers.items()}
+    pnl = storage.compute_pnl(user_id, live_prices)
+
+    positions_pnl = [
+        {
+            "symbol": s.symbol,
+            "open_qty": round(s.open_qty, 8),
+            "avg_entry_price": round(s.avg_entry_price, 6)
+            if s.avg_entry_price is not None
+            else None,
+            "live_price": s.live_price,
+            "realized_pnl_usdt": round(s.realized_pnl, 2),
+            "unrealized_pnl_usdt": round(s.unrealized_pnl, 2)
+            if s.unrealized_pnl is not None
+            else None,
+        }
+        for s in pnl.symbols
+    ]
+
+    active_rules = [
+        {
+            "id": r.id,
+            "symbol": r.symbol,
+            "amount": r.amount,
+            "stop_loss": r.stop_loss,
+            "take_profit": r.take_profit,
+            "trailing_pct": r.trailing_pct,
+            "highest_price": r.highest_price,
+        }
+        for r in storage.list_sl_tp(user_id, active_only=True)
+    ]
+
+    active_alerts = [
+        {
+            "id": a.id,
+            "type": a.alert_type,
+            "symbol": a.symbol,
+            "direction": a.direction,
+            "target": a.target,
+        }
+        for a in storage.list_alerts(user_id, active_only=True)
+    ]
+
+    dca_plans = [
+        {
+            "id": d.id,
+            "symbol": d.symbol,
+            "usdt_amount": d.usdt_amount,
+            "interval_min": d.interval_minutes,
+            "enabled": d.enabled,
+            "runs": d.total_runs,
+        }
+        for d in storage.list_dca(user_id)
+    ]
+
+    strategies = [
+        {
+            "id": st.id,
+            "type": st.strategy_type,
+            "symbol": st.symbol,
+            "timeframe": st.timeframe,
+            "enabled": st.enabled,
+            "auto_trade": st.auto_trade,
+            "last_signal": st.last_signal,
+        }
+        for st in storage.list_strategies(user_id)
+    ]
+
+    focused_coin: dict[str, Any] | None = None
+    mentioned = detect_mentioned_symbol(user_message, exchange, watchlist)
+    if mentioned:
+        try:
+            snap = await gather_ai_market_context(
+                settings=settings,
+                exchange=exchange,
+                storage=storage,
+                user_id=user_id,
+                symbol=mentioned,
+                timeframe="1h",
+            )
+            focused_coin = {
+                "symbol": mentioned,
+                "last": snap.ticker.last,
+                "change_24h_pct": snap.ticker.percentage,
+                "indicators_1h": {
+                    "ema_9": snap.ta.ema_fast,
+                    "ema_21": snap.ta.ema_slow,
+                    "ema_50": snap.ta.ema_trend,
+                    "rsi_14": round(snap.ta.rsi_14, 1),
+                    "bias": snap.ta.trend_bias,
+                },
+                "market_structure": snap.market_structure,
+                "multi_timeframe": snap.multi_timeframe,
+                "position_and_trades": snap.portfolio_context,
+            }
+        except Exception:
+            pass
+
+    return {
+        "mode": settings.binance_mode,
+        "max_order_usdt": settings.max_order_usdt,
+        "trading_paused": storage.is_trading_paused(
+            default_paused=not settings.auto_trade_enabled
+        ),
+        "watchlist": watchlist_summary,
+        "total_spot_usdt": total_usdt,
+        "top_balances": balances_summary,
+        "pnl": {
+            "total_realized_usdt": round(pnl.total_realized_pnl, 2),
+            "total_unrealized_usdt": round(pnl.total_unrealized_pnl, 2),
+            "positions": positions_pnl,
+        },
+        "active_sl_tp_rules": active_rules,
+        "active_alerts": active_alerts,
+        "dca_plans": dca_plans,
+        "strategies": strategies,
+        "focused_coin": focused_coin,
+    }

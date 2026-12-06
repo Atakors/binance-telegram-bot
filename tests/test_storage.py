@@ -73,3 +73,35 @@ def test_watchlist_pause_digest_and_pnl() -> None:
         assert report.symbols[0].avg_entry_price == 50000.0
     finally:
         store.close()
+
+
+def test_chat_mode_and_rolling_history() -> None:
+    store = BotStorage(":memory:")
+    try:
+        assert store.is_chat_mode(1) is False
+        store.set_chat_mode(1, True)
+        assert store.is_chat_mode(1) is True
+        store.set_chat_mode(1, False)
+        assert store.is_chat_mode(1) is False
+
+        for i in range(25):
+            role = "user" if i % 2 == 0 else "assistant"
+            store.append_chat_message(1, role, f"msg-{i}", keep_last=20)
+        store.append_chat_message(2, "user", "other-user")
+
+        all_kept = store.get_chat_history(1, limit=50)
+        assert len(all_kept) == 20
+        assert all_kept[0]["content"] == "msg-5"
+        assert all_kept[-1]["content"] == "msg-24"
+
+        recent = store.get_chat_history(1, limit=10)
+        assert len(recent) == 10
+        assert recent[0]["content"] == "msg-15"
+        assert recent[-1]["content"] == "msg-24"
+
+        deleted = store.clear_chat_history(1)
+        assert deleted == 20
+        assert store.get_chat_history(1) == []
+        assert len(store.get_chat_history(2)) == 1
+    finally:
+        store.close()

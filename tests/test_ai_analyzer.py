@@ -7,10 +7,17 @@ import json
 import httpx
 import pytest
 
-from bot.ai_analyzer import AiAnalyzerError, AiMarketAnalysis, CloudflareAiAnalyzer
+from bot.ai_analyzer import (
+    AiAnalyzerError,
+    AiMarketAnalysis,
+    ChatReply,
+    CloudflareAiAnalyzer,
+    SuggestedAction,
+    detect_mentioned_symbol,
+)
 from bot.config import Settings
 from bot.exchange import OrderBookSummary, TickerInfo
-from bot.formatting import format_ai_analysis
+from bot.formatting import format_ai_analysis, format_chat_reply
 from bot.indicators import TechnicalAnalysis
 
 
@@ -198,3 +205,61 @@ def test_format_ai_analysis_smoke() -> None:
     assert "STRONG_SELL" in rendered
     assert "ETH/USDT, 4h" in rendered
     assert "What's Happening:" in rendered
+
+
+def test_detect_mentioned_symbol() -> None:
+    class _Norm:
+        @staticmethod
+        def normalize_symbol(raw: str) -> str:
+            cleaned = raw.upper().replace("/", "")
+            if cleaned in ("BTC", "BTCUSDT"):
+                return "BTC/USDT"
+            if cleaned in ("SOL", "SOLUSDT"):
+                return "SOL/USDT"
+            if cleaned in ("ETH", "ETHUSDT"):
+                return "ETH/USDT"
+            raise ValueError(raw)
+
+    watchlist = ["BTC/USDT", "SOL/USDT"]
+    assert detect_mentioned_symbol("should I buy SOL right now?", _Norm(), watchlist) == "SOL/USDT"
+    assert detect_mentioned_symbol("how about ethusdt dip?", _Norm(), watchlist) == "ETH/USDT"
+    assert detect_mentioned_symbol("review my portfolio", _Norm(), watchlist) is None
+
+
+async def test_ai_analyzer_chat_and_format() -> None:
+    seen_urls: list[str] = []
+    seen_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        seen_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "model": "@cf/google/gemma-4-26b-a4b-it",
+                "reply": "SOL looks stronger than BTC <for now>.",
+                "suggested_action": {"type": "buy", "symbol": "SOL/USDT", "usdt": 35},
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        CF_ANALYZER_URL="https://example.workers.dev",
+        CF_ANALYZER_TOKEN="chat-secret",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        analyzer = CloudflareAiAnalyzer(settings, client=client)
+        res = await analyzer.chat(
+            [{"role": "user", "content": "Compare BTC and SOL"}],
+            context={"mode": "TESTNET", "free_usdt": 250.0},
+        )
+
+    assert seen_urls == ["https://example.workers.dev/chat"]
+    assert seen_bodies[0]["messages"][0]["content"] == "Compare BTC and SOL"
+    assert seen_bodies[0]["context"]["mode"] == "TESTNET"
+    assert isinstance(res, ChatReply)
+    assert res.suggested_action == SuggestedAction(action_type="buy", symbol="SOL/USDT", usdt=35.0)
+    rendered = format_chat_reply(res)
+    assert "AI Chat" in rendered
+    assert "&lt;for now&gt;" in rendered

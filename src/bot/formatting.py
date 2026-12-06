@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 from datetime import datetime, timezone
 
-from bot.ai_analyzer import AiMarketAnalysis
+from bot.ai_analyzer import AiMarketAnalysis, ChatReply
 from bot.exchange import (
     OpenOrder,
     OrderBookSummary,
@@ -75,6 +75,7 @@ def format_help(mode_label: str, max_order_usdt: float) -> str:
         f"Safety cap: <code>{fmt_num(max_order_usdt, 2)} USDT</code> per order\n\n"
         "<b>📊 Market &amp; Dashboard</b>\n"
         "• /menu — Graphical main menu &amp; sub-menus\n"
+        "• /chat [question|off|clear] — Chat in plain English with AI copilot\n"
         "• /ea &lt;sym&gt; [tf] [question] — Expert Advisor plain-English trade plan\n"
         "• /ai &lt;sym&gt; [tf] [question] — Cloudflare Workers AI market analyzer\n"
         "• /price &lt;sym&gt; — 24h ticker snapshot\n"
@@ -717,3 +718,27 @@ def format_ai_analysis(analysis: AiMarketAnalysis) -> str:
         f"\n<i>Powered by Cloudflare Workers AI ({esc(analysis.model)}) • Not financial advice.</i>"
     )
     return "\n".join(lines)
+
+
+def format_chat_welcome(mode_label: str, history_count: int) -> str:
+    """Format the AI Chat Mode welcome & quick-starter hub."""
+    mem_note = (
+        f"Memory: <b>{history_count}</b> saved message(s)"
+        if history_count > 0
+        else "Memory: <i>Fresh conversation</i>"
+    )
+    return (
+        f"💬 <b>AI Trading Chat — ON</b> [{esc(mode_label)}]\n"
+        "━━━━━━━━━━━━━━━\n"
+        "Type any question in plain English (for example: <i>\"Should I take profit on SOL?\"</i> or <i>\"Why is BTC moving?\"</i>).\n\n"
+        f"{mem_note} • Slash commands still work anytime.\n"
+        "<i>Chat never executes a trade without your confirmation tap.</i>"
+    )
+
+
+def format_chat_reply(chat_reply: ChatReply) -> str:
+    """Format a conversational AI reply for Telegram HTML."""
+    return (
+        f"💬 {esc(chat_reply.reply)}\n\n"
+        f"<i>{esc(chat_reply.model)} • AI Chat (tap Exit Chat to leave)</i>"
+    )

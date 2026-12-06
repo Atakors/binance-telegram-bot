@@ -9,6 +9,22 @@
 const DEFAULT_MODEL = "@cf/google/gemma-4-26b-a4b-it";
 const FALLBACK_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 
+const CHAT_SYSTEM_PROMPT = `You are a helpful, honest Crypto Trading Copilot chatting with a trader on Telegram.
+Rules:
+- Speak strictly in SIMPLE, EVERYDAY ENGLISH (clear, short, friendly paragraphs or 2-4 bullet points). Explain any market terms simply.
+- Base every price, balance, PnL, and rule number ONLY on the LIVE ACCOUNT & MARKET CONTEXT provided below. Never invent prices or claim you executed a trade.
+- If the user asks about a coin in focused_coin, weigh both sides (trend, higher-timeframe alignment, volume, and their open position) and avoid blindly recommending buying near the top.
+- Respond ONLY with a valid JSON object matching this schema (no markdown fences):
+{
+  "reply": "<your concise plain-English reply>",
+  "suggested_action": null | {
+    "type": "ea" | "buy" | "sell" | "rules" | "pnl",
+    "symbol": "<e.g. BTC/USDT or null>",
+    "usdt": <number or null, capped to max_order_usdt>
+  }
+}
+Only include suggested_action when a 1-tap button (like opening full EA analysis, previewing a buy/sell, checking SL/TP rules, or viewing PnL) genuinely helps the user's question.`;
+
 const SYSTEM_PROMPT = `You are a skeptical, disciplined Crypto Expert Advisor speaking to a regular trader.
 Think carefully through ALL the provided numbers before concluding, then write ALL prose strictly in SIMPLE, EVERYDAY ENGLISH.
 
@@ -209,7 +225,28 @@ function normalizeAnalysis(parsed, fallbackText, portfolioContext) {
   };
 }
 
-async function runModelWithFallback(env, primaryModel, messages) {
+function normalizeSuggestedAction(rawAction, maxOrderUsdt) {
+  if (!rawAction || typeof rawAction !== "object") {
+    return null;
+  }
+  const allowed = new Set(["ea", "buy", "sell", "rules", "pnl"]);
+  const type = String(rawAction.type || "").toLowerCase();
+  if (!allowed.has(type)) {
+    return null;
+  }
+  const symbol = rawAction.symbol ? String(rawAction.symbol).trim().toUpperCase() : null;
+  let usdt = null;
+  if (rawAction.usdt !== null && rawAction.usdt !== undefined && rawAction.usdt !== "") {
+    const num = Number(rawAction.usdt);
+    if (Number.isFinite(num) && num > 0) {
+      const cap = Number(maxOrderUsdt);
+      usdt = Number.isFinite(cap) && cap > 0 ? Math.min(num, cap) : num;
+    }
+  }
+  return { type, symbol, usdt };
+}
+
+async function runModelWithFallback(env, primaryModel, messages, requireJson = true) {
   let primaryErr = null;
   try {
     const aiResult = await env.AI.run(primaryModel, {
@@ -219,8 +256,13 @@ async function runModelWithFallback(env, primaryModel, messages) {
       chat_template_kwargs: { enable_thinking: false },
     });
     const parsed = extractAnalysisJson(aiResult);
+    const rawText = getRawModelText(aiResult);
+    const rawStr = typeof rawText === "string" ? rawText : "";
     if (parsed && typeof parsed === "object") {
-      return { modelUsed: primaryModel, parsed, rawText: "" };
+      return { modelUsed: primaryModel, parsed, rawText: rawStr };
+    }
+    if (!requireJson && rawStr.trim()) {
+      return { modelUsed: primaryModel, parsed: null, rawText: rawStr };
     }
     primaryErr = new Error("Primary model returned non-JSON output");
   } catch (err) {
@@ -265,6 +307,7 @@ export default {
         model,
         fallback_model: FALLBACK_MODEL,
         expert_advisor: true,
+        chat: true,
         auth_required: Boolean(env.ANALYZER_API_KEY),
       });
     }
@@ -359,6 +402,91 @@ export default {
         );
         return jsonResponse(
           { ok: false, error: `Workers AI failed: ${String(err)}` },
+          502
+        );
+      }
+    }
+
+    if (request.method === "POST" && url.pathname === "/chat") {
+      const authorized = await verifyBearer(request, env.ANALYZER_API_KEY);
+      if (!authorized) {
+        console.log(JSON.stringify({ event: "auth_failed", path: url.pathname }));
+        return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+      }
+
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+
+      const rawMsgs = Array.isArray(body?.messages) ? body.messages : [];
+      const history = rawMsgs
+        .filter((m) => m && (m.role === "user" || m.role === "assistant") && String(m.content || "").trim())
+        .slice(-12)
+        .map((m) => ({ role: m.role, content: String(m.content).slice(0, 2000) }));
+
+      if (history.length === 0) {
+        return jsonResponse({ ok: false, error: "Missing required field: messages" }, 400);
+      }
+
+      if (!env.AI) {
+        return jsonResponse({ ok: false, error: "Workers AI binding not configured" }, 500);
+      }
+
+      const contextObj = body?.context && typeof body.context === "object" ? body.context : {};
+      const aiMessages = [
+        {
+          role: "system",
+          content: `${CHAT_SYSTEM_PROMPT}\n\nLIVE ACCOUNT & MARKET CONTEXT:\n${JSON.stringify(contextObj)}`,
+        },
+        ...history,
+      ];
+
+      const startMs = Date.now();
+      try {
+        const { modelUsed, parsed, rawText } = await runModelWithFallback(
+          env,
+          model,
+          aiMessages,
+          false
+        );
+
+        const cleanRaw = rawText.replace(/<thought>[\s\S]*?<\/thought>/gi, "").trim();
+        const reply = parsed?.reply
+          ? String(parsed.reply)
+          : cleanRaw || "Sorry, I couldn't put together an answer right now. Please try again.";
+        const suggestedAction = normalizeSuggestedAction(
+          parsed?.suggested_action,
+          contextObj.max_order_usdt
+        );
+
+        console.log(
+          JSON.stringify({
+            event: "chat_ok",
+            model: modelUsed,
+            turns: history.length,
+            has_action: Boolean(suggestedAction),
+            latency_ms: Date.now() - startMs,
+          })
+        );
+
+        return jsonResponse({
+          ok: true,
+          model: modelUsed,
+          reply,
+          suggested_action: suggestedAction,
+        });
+      } catch (err) {
+        console.log(
+          JSON.stringify({
+            event: "chat_error",
+            error: String(err),
+          })
+        );
+        return jsonResponse(
+          { ok: false, error: `Workers AI chat failed: ${String(err)}` },
           502
         );
       }

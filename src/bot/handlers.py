@@ -7,7 +7,7 @@ import logging
 import secrets
 import time
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from telegram import (
     InlineKeyboardButton,
@@ -15,16 +15,18 @@ from telegram import (
     ReplyKeyboardMarkup,
     Update,
 )
-from telegram.constants import ParseMode
+from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from bot.ai_analyzer import (
     AiAnalyzerError,
     AiMarketAnalysis,
+    ChatReply,
     CloudflareAiAnalyzer,
     EaProposal,
     gather_ai_market_context,
+    gather_chat_context,
 )
 from bot.config import Settings
 from bot.exchange import SUPPORTED_TIMEFRAMES, BinanceService, ExchangeError
@@ -34,6 +36,8 @@ from bot.formatting import (
     format_ai_analysis,
     format_alerts,
     format_balances,
+    format_chat_reply,
+    format_chat_welcome,
     format_coin_card,
     format_dca_plans,
     format_ea_submenu,
@@ -66,7 +70,7 @@ MAIN_REPLY_KEYBOARD = ReplyKeyboardMarkup(
         ["🎛 Main Menu", "🤖 Expert Advisor"],
         ["📊 Markets & Charts", "💱 Quick Trade"],
         ["🛡 Safety & Alerts", "💼 Portfolio"],
-        ["⚙️ Bots & Settings"],
+        ["💬 AI Chat", "⚙️ Bots & Settings"],
     ],
     resize_keyboard=True,
 )
@@ -609,7 +613,10 @@ class BotHandlers:
                 InlineKeyboardButton("⚙️ Bots & Settings", callback_data="sub:settings"),
             ],
             [
+                InlineKeyboardButton("💬 AI Chat", callback_data="sub:chat"),
                 InlineKeyboardButton(pause_label, callback_data="menu:pause"),
+            ],
+            [
                 InlineKeyboardButton("🔄 Refresh", callback_data="sub:home"),
             ],
         ]
@@ -812,11 +819,198 @@ class BotHandlers:
         )
         return text, markup
 
+    def _build_chat_hub(self, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+        """Build the interactive AI Chat hub screen and quick-prompt keyboard."""
+        history_count = len(self._storage.get_chat_history(user_id, limit=20))
+        text = format_chat_welcome(self._settings.mode_label, history_count)
+        markup = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "📊 Review my portfolio", callback_data="chat:p:port"
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
+                        "🔍 Best setup now", callback_data="chat:p:best"
+                    ),
+                    InlineKeyboardButton(
+                        "🛡 Check my stops", callback_data="chat:p:risk"
+                    ),
+                ],
+                [
+                    InlineKeyboardButton("🧹 Clear Memory", callback_data="chat:clear"),
+                    InlineKeyboardButton("🛑 Exit Chat", callback_data="chat:off"),
+                ],
+                [
+                    InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home"),
+                ],
+            ]
+        )
+        return text, markup
+
+    def _build_chat_reply_markup(
+        self, suggested_action: Any | None
+    ) -> InlineKeyboardMarkup:
+        """Build optional 1-tap safe preview button plus chat memory/exit controls."""
+        rows: list[list[InlineKeyboardButton]] = []
+        if suggested_action is not None:
+            atype = getattr(suggested_action, "action_type", "")
+            raw_sym = getattr(suggested_action, "symbol", None) or "BTC/USDT"
+            try:
+                compact = self._exchange.normalize_symbol(raw_sym).replace("/", "")
+            except Exception:
+                compact = raw_sym.replace("/", "").upper()
+            if not compact:
+                compact = "BTCUSDT"
+
+            if atype == "ea":
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            f"🧠 Open EA ({compact})",
+                            callback_data=f"ea:{compact}:1h",
+                        )
+                    ]
+                )
+            elif atype == "buy":
+                raw_usdt = getattr(suggested_action, "usdt", None) or 25.0
+                usdt_int = max(
+                    10,
+                    min(int(round(float(raw_usdt))), int(self._settings.max_order_usdt)),
+                )
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            f"🟢 Preview Buy ${usdt_int} {compact}",
+                            callback_data=f"qb:{compact}:{usdt_int}",
+                        )
+                    ]
+                )
+            elif atype == "sell":
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            f"🔴 Preview Sell 50% {compact}",
+                            callback_data=f"qs:{compact}:50",
+                        )
+                    ]
+                )
+            elif atype == "rules":
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            "🛡 View Risk Rules", callback_data="menu:rules"
+                        )
+                    ]
+                )
+            elif atype == "pnl":
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            "💹 View PnL Report", callback_data="menu:pnl"
+                        )
+                    ]
+                )
+
+        rows.append(
+            [
+                InlineKeyboardButton("🧹 Clear Memory", callback_data="chat:clear"),
+                InlineKeyboardButton("🛑 Exit Chat", callback_data="chat:off"),
+            ]
+        )
+        return InlineKeyboardMarkup(rows)
+
+    async def _run_chat_turn(self, user_id: int, user_text: str) -> ChatReply:
+        """Gather live context, query AI chat with rolling history, and persist turn."""
+        if self._ai_analyzer is None or not self._settings.has_ai_analyzer:
+            raise AiAnalyzerError(
+                "Cloudflare AI analyzer is not configured (set CLOUDFLARE_WORKER_URL)."
+            )
+        chat_ctx = await gather_chat_context(
+            self._settings, self._exchange, self._storage, user_id, user_text
+        )
+        prior = self._storage.get_chat_history(user_id, limit=10)
+        messages = [*prior, {"role": "user", "content": user_text}]
+        reply = await self._ai_analyzer.chat(messages, context=chat_ctx)
+        self._storage.append_chat_message(user_id, "user", user_text)
+        self._storage.append_chat_message(user_id, "assistant", reply.reply)
+        return reply
+
+    async def _answer_chat_message(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        user_id: int,
+        user_text: str,
+    ) -> None:
+        """Reply to a user's chat message using live context and persistent memory."""
+        bot = getattr(context, "bot", None)
+        chat_obj = getattr(update, "effective_chat", None)
+        if bot is not None and chat_obj is not None:
+            try:
+                await bot.send_chat_action(
+                    chat_id=chat_obj.id, action=ChatAction.TYPING
+                )
+            except Exception:
+                pass
+
+        try:
+            reply = await self._run_chat_turn(user_id, user_text)
+        except (ExchangeError, AiAnalyzerError, ValueError) as exc:
+            await self._reply(update, f"❌ AI Chat failed: {esc(exc)}")
+            return
+        except Exception as exc:
+            await self._reply(update, f"❌ Could not complete AI Chat: {esc(exc)}")
+            return
+
+        markup = self._build_chat_reply_markup(reply.suggested_action)
+        await self._reply(update, format_chat_reply(reply), reply_markup=markup)
+
+    async def chat(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Handle /chat, /chat off, /chat clear, and /chat <question>."""
+        if not await self._require_auth(update):
+            return
+        user = update.effective_user
+        if user is None:
+            return
+
+        args = [a.strip() for a in (context.args or []) if a.strip()]
+        first = args[0].lower() if args else ""
+
+        if first in ("off", "exit", "stop", "quit"):
+            self._storage.set_chat_mode(user.id, False)
+            await self._reply(
+                update,
+                "🛑 <b>AI Chat Mode paused.</b> Regular menu buttons and commands are still active.",
+                reply_markup=MAIN_REPLY_KEYBOARD,
+            )
+            return
+
+        if first in ("clear", "reset", "new"):
+            deleted = self._storage.clear_chat_history(user.id)
+            _, markup = self._build_chat_hub(user.id)
+            await self._reply(
+                update,
+                f"🧹 Cleared <b>{deleted}</b> chat message(s). Fresh conversation ready!",
+                reply_markup=markup,
+            )
+            return
+
+        if args:
+            await self._answer_chat_message(update, context, user.id, " ".join(args))
+            return
+
+        self._storage.set_chat_mode(user.id, True)
+        text, markup = self._build_chat_hub(user.id)
+        await self._reply(update, text, reply_markup=markup)
+
     async def on_menu_button(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
-        """Handle persistent bottom ReplyKeyboard button taps."""
-        del context
+        """Handle persistent bottom ReplyKeyboard button taps and AI Chat free text."""
         if update.effective_message is None or not update.effective_message.text:
             return
         if not await self._require_auth(update):
@@ -826,6 +1020,11 @@ class BotHandlers:
             return
 
         label = update.effective_message.text.strip()
+        if label == "💬 AI Chat":
+            self._storage.set_chat_mode(user.id, True)
+            text, markup = self._build_chat_hub(user.id)
+            await self._reply(update, text, reply_markup=markup)
+            return
         if label == "🎛 Main Menu":
             text, markup = await self._build_dashboard_view(user.id)
             await self._reply(update, text, reply_markup=markup)
@@ -850,6 +1049,8 @@ class BotHandlers:
         elif label == "⚙️ Bots & Settings":
             text, markup = self._build_settings_submenu(user.id)
             await self._reply(update, text, reply_markup=markup)
+        elif self._storage.is_chat_mode(user.id):
+            await self._answer_chat_message(update, context, user.id, label)
 
     # ------------------------------------------------------------------
     # Manual Trading & Account Commands
@@ -1634,7 +1835,6 @@ class BotHandlers:
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
         """Handle inline confirmation/cancellation and dashboard button clicks."""
-        del context
         query = update.callback_query
         if query is None:
             return
@@ -1693,6 +1893,10 @@ class BotHandlers:
 
         if action == "sub":
             await self._cb_sub(query, user.id, parts)
+            return
+
+        if action == "chat":
+            await self._cb_chat(query, context, user.id, parts)
             return
 
         if action == "qb" and len(parts) == 3:
@@ -2071,6 +2275,11 @@ class BotHandlers:
             text, markup = await self._build_dashboard_view(user_id)
             await self._safe_edit(query, text, reply_markup=markup)
             return
+        if view == "chat":
+            self._storage.set_chat_mode(user_id, True)
+            text, markup = self._build_chat_hub(user_id)
+            await self._safe_edit(query, text, reply_markup=markup)
+            return
         if view == "markets":
             text, markup = await self._build_markets_submenu(user_id)
             await self._safe_edit(query, text, reply_markup=markup)
@@ -2119,6 +2328,78 @@ class BotHandlers:
             return
 
         await self._safe_edit(query, "⚠️ Unknown sub-menu.", reply_markup=back_home)
+
+    async def _cb_chat(
+        self,
+        query,
+        context: ContextTypes.DEFAULT_TYPE,
+        user_id: int,
+        parts: list[str],
+    ) -> None:
+        sub = parts[1] if len(parts) > 1 else ""
+        if sub == "off":
+            self._storage.set_chat_mode(user_id, False)
+            await self._safe_edit(
+                query,
+                "🛑 <b>AI Chat Mode paused.</b> Regular menu buttons and commands are still active.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home")]]
+                ),
+            )
+            return
+
+        if sub == "clear":
+            deleted = self._storage.clear_chat_history(user_id)
+            await self._safe_edit(
+                query,
+                f"🧹 Cleared <b>{deleted}</b> chat message(s). Send a new question anytime!",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("💬 Chat Hub", callback_data="sub:chat"),
+                            InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home"),
+                        ]
+                    ]
+                ),
+            )
+            return
+
+        if sub == "p" and len(parts) == 3:
+            prompts = {
+                "port": "Please review my current portfolio, open positions, and overall PnL in simple English.",
+                "best": "Looking at my watchlist coins right now, which one has the cleanest setup and why?",
+                "risk": "Please check my open positions, stop-loss/take-profit rules, and any risks I should watch.",
+            }
+            prompt_text = prompts.get(parts[2])
+            if not prompt_text:
+                await self._safe_edit(query, "⚠️ Unknown chat prompt.")
+                return
+
+            await self._safe_edit(query, "💬 <i>Thinking about your request...</i>")
+            bot = getattr(context, "bot", None)
+            msg = getattr(query, "message", None)
+            if bot is not None and msg is not None:
+                try:
+                    await bot.send_chat_action(
+                        chat_id=msg.chat_id, action=ChatAction.TYPING
+                    )
+                except Exception:
+                    pass
+
+            try:
+                reply = await self._run_chat_turn(user_id, prompt_text)
+            except (ExchangeError, AiAnalyzerError, ValueError) as exc:
+                await self._safe_edit(query, f"❌ AI Chat failed: {esc(exc)}")
+                return
+            except Exception as exc:
+                await self._safe_edit(query, f"❌ Could not complete AI Chat: {esc(exc)}")
+                return
+
+            markup = self._build_chat_reply_markup(reply.suggested_action)
+            await self._safe_edit(query, format_chat_reply(reply), reply_markup=markup)
+            return
+
+        await self._safe_edit(query, "⚠️ Unknown chat action.")
 
     async def _cb_book(self, query, compact: str) -> None:
         back = InlineKeyboardMarkup(

@@ -4,8 +4,8 @@ An async, SQLite-backed Telegram trading & automation suite for **Binance Spot T
 
 ## Highlights
 
-- **Graphical Menu & Sub-Menus (`/menu`)**: Persistent bottom quick-bar (`🎛 Main Menu`, `🤖 Expert Advisor`, `📊 Markets & Charts`, `💱 Quick Trade`, `🛡 Safety & Alerts`, `💼 Portfolio`, `⚙️ Bots & Settings`) and inline sub-menus with 24h price-range gauges, quick buys (`$25` / `$50` / `$100`), quick sells (`25%` / `50%` / `100%`), and pause/resume controls.
-- **Simple-English Expert Advisor (`/ea`, `/ai`)**: Sends live Spot ticker, indicators, order book depth, and your free balances to a Cloudflare Worker (`worker/`) powered by `@cf/meta/llama-3.3-70b-instruct-fp8-fast`. Explains what's happening in plain, everyday English, proposes a ready-made trade + safety floor/target with 1-tap `Buy + Set SL/TP` confirmation, and supports autonomous background EA watchers (`/ea auto`).
+- **Graphical Menu & Sub-Menus (`/menu`)**: Persistent bottom quick-bar (`🎛 Main Menu`, `🤖 Expert Advisor`, `📊 Markets & Charts`, `💱 Quick Trade`, `🛡 Safety & Alerts`, `💼 Portfolio`, `💬 AI Chat`, `⚙️ Bots & Settings`) and inline sub-menus with 24h price-range gauges, quick buys (`$25` / `$50` / `$100`), quick sells (`25%` / `50%` / `100%`), and pause/resume controls.
+- **Simple-English Expert Advisor & AI Chat (`/ea`, `/ai`, `/chat`)**: Sends live Spot ticker, indicators, order book depth, and your free balances to a Cloudflare Worker (`worker/`) powered by `@cf/google/gemma-4-26b-a4b-it` (with Llama 3.3 fallback). Explains what's happening in plain, everyday English, supports interactive conversational `/chat` mode with rolling SQLite memory + live portfolio context, proposes 1-tap safe preview actions (never auto-executing trades from chat), and runs autonomous background EA watchers (`/ea auto`).
 - **Technical & Order-Book Intelligence**: Pure-Python EMA (9/21/50), Wilder RSI(14), MACD(12,26,9), Bollinger Bands(20,2), ATR(14) (`/ta`), plus live bid/ask depth and spread (`/book`).
 - **Automated Risk Protection**: Background Stop-Loss, Take-Profit (`/sltp`), and ratcheting Trailing Stop-Loss (`/trail`) watchers.
 - **Smart Alerts**: One-shot Price (`/alert`) and RSI(14) (`/rsialert`) alerts pushed directly to Telegram.
@@ -40,6 +40,7 @@ An async, SQLite-backed Telegram trading & automation suite for **Binance Spot T
 | Category | Command | Example |
 | :--- | :--- | :--- |
 | **Dashboard** | `/menu`, `/watch [add\|rm] [sym]` | `/menu`, `/watch add SOL` |
+| **AI Chat** | `/chat [question\|off\|clear]` | `/chat`, `/chat should I buy SOL?` |
 | **Expert Advisor** | `/ea <sym> [tf] [question]`, `/ea auto <sym> <tf> <usdt> [auto\|notify]` | `/ea BTC`, `/ea auto BTC 1h 50 auto` |
 | **Market & TA** | `/ai <sym> [tf] [question]`, `/price <sym>`, `/book <sym>`, `/ta <sym> [tf]` | `/ai BTC 1h`, `/ai ETH should I sell?` |
 | **Manual Orders** | `/buy <sym> <amt> [price]`, `/sell <sym> <amt> [price]` | `/buy BTC 50usdt`, `/sell BTC 0.001 95000` |

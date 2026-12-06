@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 BOT_COMMANDS = [
     BotCommand("menu", "Graphical main menu & sub-menus"),
+    BotCommand("chat", "AI Chat assistant (live portfolio & TA)"),
     BotCommand("ea", "Expert Advisor AI trade plan & auto-EA"),
     BotCommand("ai", "Cloudflare Workers AI market analysis"),
     BotCommand("price", "24h ticker price (e.g. /price BTC)"),
@@ -177,6 +178,7 @@ def build_application(settings: Settings) -> Application:
         "help": handlers.start,
         "whoami": handlers.whoami,
         "menu": handlers.menu,
+        "chat": handlers.chat,
         "ea": handlers.ea,
         "ai": handlers.ai,
         "price": handlers.price,

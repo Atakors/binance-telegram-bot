@@ -5,9 +5,24 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from bot.ai_analyzer import AiMarketAnalysis, CloudflareAiAnalyzer, EaProposal
+from bot.ai_analyzer import (
+    AiMarketAnalysis,
+    ChatReply,
+    CloudflareAiAnalyzer,
+    EaProposal,
+    SuggestedAction,
+)
 from bot.config import Settings
-from bot.exchange import BinanceService, OrderBookSummary, OrderPreview, OrderResult, TickerInfo
+from bot.exchange import (
+    AssetBalance,
+    BinanceService,
+    ExchangeError,
+    OrderBookSummary,
+    OrderPreview,
+    OrderResult,
+    PortfolioSnapshot,
+    TickerInfo,
+)
 from bot.handlers import BotHandlers
 from bot.pending_orders import PendingOrderStore
 from bot.storage import BotStorage
@@ -447,4 +462,164 @@ async def test_submenus_reply_keyboard_and_ea_trade_flow() -> None:
     assert "Safety Rule" in q_ok.edit_message_text.call_args.args[0]
     assert len(storage.list_sl_tp(100, active_only=True)) == 1
     assert storage.list_journal(100)[0].source == "ea"
+    storage.close()
+
+
+async def test_ai_chat_mode_and_one_off_flow() -> None:
+    settings = Settings(
+        _env_file=None,
+        ALLOWED_USER_IDS="100",
+        BINANCE_API_KEY="k",
+        BINANCE_API_SECRET="s",
+        MAX_ORDER_USDT=500.0,
+        CF_ANALYZER_URL="https://example.workers.dev",
+    )
+    storage = BotStorage(":memory:")
+    exchange = AsyncMock(spec=BinanceService)
+
+    def _norm(raw: str) -> str:
+        cleaned = raw.upper().replace("/", "")
+        if cleaned in ("BTC", "BTCUSDT"):
+            return "BTC/USDT"
+        if cleaned in ("SOL", "SOLUSDT"):
+            return "SOL/USDT"
+        raise ExchangeError(f"Unsupported pair: {raw}")
+
+    exchange.normalize_symbol.side_effect = _norm
+    btc_ticker = TickerInfo(
+        symbol="BTC/USDT",
+        last=50000.0,
+        bid=49995.0,
+        ask=50005.0,
+        percentage=2.0,
+        high=51000.0,
+        low=48000.0,
+        quote_volume=500000.0,
+    )
+    sol_ticker = TickerInfo(
+        symbol="SOL/USDT",
+        last=100.0,
+        bid=99.9,
+        ask=100.1,
+        percentage=1.5,
+        high=103.0,
+        low=97.0,
+        quote_volume=250000.0,
+    )
+    exchange.get_tickers_batch.return_value = {
+        "BTC/USDT": btc_ticker,
+        "SOL/USDT": sol_ticker,
+    }
+    exchange.get_ticker.return_value = btc_ticker
+    exchange.get_balances.return_value = PortfolioSnapshot(
+        balances=[
+            AssetBalance(
+                asset="USDT",
+                free=250.0,
+                used=0.0,
+                total=250.0,
+                usdt_value=250.0,
+            )
+        ],
+        total_usdt=250.0,
+    )
+    exchange.get_orderbook_summary.return_value = OrderBookSummary(
+        symbol="BTC/USDT",
+        bids=[(49995.0, 2.0)],
+        asks=[(50005.0, 1.5)],
+        spread_abs=10.0,
+        spread_pct=0.02,
+        bid_volume=2.0,
+        ask_volume=1.5,
+    )
+    ohlcv = []
+    p = 100.0
+    for i in range(61):
+        p += 2.0 if i % 2 == 0 else -1.0
+        ohlcv.append([i * 3600000.0, p - 0.5, p + 1.0, p - 1.0, p, 50.0])
+    exchange.get_ohlcv.return_value = ohlcv
+
+    ai_analyzer = AsyncMock(spec=CloudflareAiAnalyzer)
+    ai_analyzer.chat.return_value = ChatReply(
+        model="@cf/google/gemma-4-26b-a4b-it",
+        reply="BTC looks steady.",
+        suggested_action=SuggestedAction(
+            action_type="buy", symbol="BTC/USDT", usdt=50.0
+        ),
+    )
+
+    handlers = BotHandlers(
+        settings, exchange, PendingOrderStore(), storage, ai_analyzer
+    )
+
+    def _make_text_update(text: str) -> tuple[SimpleNamespace, AsyncMock]:
+        reply_mock = AsyncMock()
+        upd = SimpleNamespace(
+            effective_user=SimpleNamespace(id=100, username="tester"),
+            effective_chat=SimpleNamespace(id=100),
+            effective_message=SimpleNamespace(text=text, reply_text=reply_mock),
+            callback_query=None,
+        )
+        return upd, reply_mock
+
+    # a. Plain text while Chat Mode is OFF does NOT call ai_analyzer.chat
+    u_off, r_off = _make_text_update("Hello there")
+    await handlers.on_menu_button(u_off, SimpleNamespace())
+    assert ai_analyzer.chat.await_count == 0
+    r_off.assert_not_awaited()
+
+    # b. Tapping "💬 AI Chat" enables Chat Mode and sends welcome hub
+    u_btn, r_btn = _make_text_update("💬 AI Chat")
+    await handlers.on_menu_button(u_btn, SimpleNamespace())
+    assert storage.is_chat_mode(100) is True
+    assert "AI Trading Chat" in r_btn.call_args.args[0]
+
+    # c. Free text routes to ai_analyzer.chat, persists memory, renders safe qb button
+    u_q, r_q = _make_text_update("How is BTC looking?")
+    await handlers.on_menu_button(u_q, SimpleNamespace())
+    assert ai_analyzer.chat.await_count == 1
+    history = storage.get_chat_history(100)
+    assert len(history) == 2
+    assert history[0]["role"] == "user"
+    assert history[1]["content"] == "BTC looks steady."
+    chat_markup = r_q.call_args.kwargs["reply_markup"]
+    assert chat_markup.inline_keyboard[0][0].callback_data == "qb:BTCUSDT:50"
+    exchange.execute_market_order_usdt.assert_not_awaited()
+    exchange.place_order.assert_not_awaited()
+
+    # d. /chat clear wipes history
+    u_clr, r_clr = _make_message_update(100)
+    await handlers.chat(u_clr, SimpleNamespace(args=["clear"]))
+    assert len(storage.get_chat_history(100)) == 0
+    assert "Cleared" in r_clr.call_args.args[0]
+
+    # e. /chat off disables chat mode and stops free-text routing
+    u_stop, r_stop = _make_message_update(100)
+    await handlers.chat(u_stop, SimpleNamespace(args=["off"]))
+    assert storage.is_chat_mode(100) is False
+    assert "paused" in r_stop.call_args.args[0]
+    u_off2, r_off2 = _make_text_update("Ignore this plain text")
+    await handlers.on_menu_button(u_off2, SimpleNamespace())
+    assert ai_analyzer.chat.await_count == 1
+    r_off2.assert_not_awaited()
+
+    # f. One-off /chat <question> works even while Chat Mode is OFF
+    u_one, r_one = _make_message_update(100)
+    await handlers.chat(
+        u_one, SimpleNamespace(args=["Should", "I", "hold", "BTC?"])
+    )
+    assert ai_analyzer.chat.await_count == 2
+    assert "BTC looks steady." in r_one.call_args.args[0]
+
+    # g. Callback chat:p:port and chat:off
+    cb_port, q_port = _make_callback_update(100, "chat:p:port")
+    await handlers.on_callback(cb_port, SimpleNamespace())
+    assert ai_analyzer.chat.await_count == 3
+    assert "BTC looks steady." in q_port.edit_message_text.call_args.args[0]
+
+    storage.set_chat_mode(100, True)
+    cb_off, q_off = _make_callback_update(100, "chat:off")
+    await handlers.on_callback(cb_off, SimpleNamespace())
+    assert storage.is_chat_mode(100) is False
+    assert "paused" in q_off.edit_message_text.call_args.args[0]
     storage.close()
