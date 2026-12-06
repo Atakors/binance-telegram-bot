@@ -24,7 +24,16 @@ WHAT THIS BOT SUPPORTS (via suggested_action):
    - Protect a coin the user holds with stop_loss (price below current), take_profit (price above current), and/or trailing_pct (1 to 30%).
    - Check unprotected_positions during portfolio reviews and offer to protect any unprotected coin!
 3. Automated Strategies & Plans:
-   - "add_strat": Create "ema_rsi" (EMA 9/21 + RSI), "grid" (price range grid with lower, upper, levels 2..50), or "ea" (hourly AI Expert Advisor watcher). Unless the user specifically asks for auto-trading, default auto_trade to false (NOTIFY-only safe mode).
+   - "add_strat": Create one of 8 bots via strategy_type:
+     * "dip_buy": Buys when price drops drop_pct% (default 5) from recent peak.
+     * "bb_bounce": Mean reversion — buys lower Bollinger Band (RSI < 35), sells upper Band (RSI > 65).
+     * "breakout": Catches strong 20-candle breakouts with >=1.5x average volume.
+     * "macd": Rides MACD momentum aligned above EMA 50.
+     * "tp_ladder": Profit-taker ladder — scales out at +tp1_pct% (default 5), +tp2_pct% (default 10), and trails trail_pct% (default 5).
+     * "ema_rsi": EMA 9/21 + RSI crossover.
+     * "grid": Price range grid with lower, upper, levels 2..50.
+     * "ea": Hourly AI Expert Advisor watcher.
+     Unless the user specifically asks for auto-trading, default auto_trade to false (NOTIFY-only safe mode).
    - "add_dca": Recurring auto-buy (needs symbol, usdt, interval like "1h", "4h", "1d", "1w").
    - "add_alert": Price alert (needs symbol, direction "above" or "below", target price).
 4. Bot & Watchlist Controls:
@@ -51,9 +60,13 @@ RULES:
     "type": "history" | "orders" | "balance" | "pnl" | "rules" | "strats" | "ea" | "buy" | "sell" | "add_sltp" | "add_strat" | "add_dca" | "add_alert" | "toggle_strat" | "del_strat" | "toggle_pause" | "add_watch",
     "symbol": "<e.g. BTC/USDT or null>",
     "usdt": <number or null, capped to max_order_usdt>,
-    "strategy_type": "ema_rsi" | "grid" | "ea" | null,
+    "strategy_type": "dip_buy" | "bb_bounce" | "breakout" | "macd" | "tp_ladder" | "ema_rsi" | "grid" | "ea" | null,
     "timeframe": "<15m | 1h | 4h | 1d or null>",
     "auto_trade": <true | false | null>,
+    "drop_pct": <number 1..50 or null, for dip_buy>,
+    "tp1_pct": <number 1..200 or null, for tp_ladder>,
+    "tp2_pct": <number or null, for tp_ladder>,
+    "trail_pct": <number 1..30 or null, for tp_ladder>,
     "lower": <number or null, for grid>,
     "upper": <number or null, for grid>,
     "levels": <integer 2..50 or null, for grid>,
@@ -329,23 +342,38 @@ function normalizeSuggestedAction(rawAction, maxOrderUsdt) {
   let trailingPct = null;
   let strategyId = null;
   let paused = null;
+  let dropPct = null;
+  let tp1Pct = null;
+  let tp2Pct = null;
+  let trailPct = null;
 
   if (type === "add_strat") {
     const rawType = String(rawAction.strategy_type || "ema_rsi")
       .trim()
       .toLowerCase();
-    if (rawType === "grid") {
-      strategyType = "grid";
-    } else if (rawType === "ea" || rawType === "ai_ea" || rawType === "ai") {
-      strategyType = "ea";
-    } else {
-      strategyType = "ema_rsi";
-    }
+    const stratAliases = {
+      grid: "grid",
+      ea: "ea",
+      ai_ea: "ea",
+      ai: "ea",
+      dip: "dip_buy",
+      dip_buy: "dip_buy",
+      bb: "bb_bounce",
+      bollinger: "bb_bounce",
+      bb_bounce: "bb_bounce",
+      breakout: "breakout",
+      macd: "macd",
+      ladder: "tp_ladder",
+      tp_ladder: "tp_ladder",
+      ema: "ema_rsi",
+      ema_rsi: "ema_rsi",
+    };
+    strategyType = stratAliases[rawType] || "ema_rsi";
 
     const allowedTfs = new Set(["1m", "5m", "15m", "30m", "1h", "4h", "1d"]);
     const rawTf = String(rawAction.timeframe || "").trim().toLowerCase();
     timeframe =
-      strategyType === "grid"
+      strategyType === "grid" || strategyType === "dip_buy" || strategyType === "tp_ladder"
         ? "tick"
         : allowedTfs.has(rawTf)
           ? rawTf
@@ -357,7 +385,17 @@ function normalizeSuggestedAction(rawAction, maxOrderUsdt) {
       autoTrade = strategyType === "grid";
     }
 
-    if (strategyType === "grid") {
+    if (strategyType === "dip_buy") {
+      const rawDrop = toPosNum(rawAction.drop_pct) ?? 5;
+      dropPct = Math.max(1, Math.min(50, Math.round(rawDrop * 10) / 10));
+    } else if (strategyType === "tp_ladder") {
+      const r1 = toPosNum(rawAction.tp1_pct) ?? 5;
+      tp1Pct = Math.max(1, Math.min(200, Math.round(r1 * 10) / 10));
+      const r2 = toPosNum(rawAction.tp2_pct) ?? Math.max(tp1Pct + 5, 10);
+      tp2Pct = Math.max(tp1Pct + 1, Math.min(500, Math.round(r2 * 10) / 10));
+      const rt = toPosNum(rawAction.trail_pct) ?? 5;
+      trailPct = Math.max(1, Math.min(30, Math.round(rt * 10) / 10));
+    } else if (strategyType === "grid") {
       lower = toPosNum(rawAction.lower);
       upper = toPosNum(rawAction.upper);
       const rawLevels = Number(rawAction.levels);
@@ -431,6 +469,10 @@ function normalizeSuggestedAction(rawAction, maxOrderUsdt) {
     trailing_pct: trailingPct,
     strategy_id: strategyId,
     paused,
+    drop_pct: dropPct,
+    tp1_pct: tp1Pct,
+    tp2_pct: tp2Pct,
+    trail_pct: trailPct,
   };
 }
 

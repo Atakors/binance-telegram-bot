@@ -12,6 +12,17 @@ from typing import Literal
 
 DEFAULT_WATCHLIST = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT"]
 
+StrategyType = Literal[
+    "ema_rsi",
+    "grid",
+    "ea",
+    "dip_buy",
+    "bb_bounce",
+    "breakout",
+    "macd",
+    "tp_ladder",
+]
+
 
 @dataclass(frozen=True)
 class AlertRule:
@@ -65,7 +76,7 @@ class StrategyConfig:
     id: int
     user_id: int
     chat_id: int
-    strategy_type: Literal["ema_rsi", "grid", "ea"]
+    strategy_type: StrategyType
     symbol: str
     timeframe: str
     params: dict
@@ -513,7 +524,7 @@ class BotStorage:
         self,
         user_id: int,
         chat_id: int,
-        strategy_type: Literal["ema_rsi", "grid", "ea"],
+        strategy_type: StrategyType,
         symbol: str,
         timeframe: str,
         params: dict,

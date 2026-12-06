@@ -371,6 +371,25 @@ def format_strategies(strategies: list[StrategyConfig]) -> str:
                 f"EA Advisor ({s.timeframe}) {s.params.get('usdt_amount', 50)} USDT "
                 f"(≥{min_conf}% conf) [{mode}]"
             )
+        elif s.strategy_type == "dip_buy":
+            drop_pct = s.params.get("drop_pct", 5.0)
+            usdt = s.params.get("usdt_amount", 30.0)
+            desc = f"Dip Buyer (-{drop_pct:g}% dip) {usdt} USDT [{mode}]"
+        elif s.strategy_type == "bb_bounce":
+            usdt = s.params.get("usdt_amount", 30.0)
+            desc = f"Bollinger Bounce ({s.timeframe}) {usdt} USDT [{mode}]"
+        elif s.strategy_type == "breakout":
+            usdt = s.params.get("usdt_amount", 30.0)
+            vol_mult = s.params.get("vol_mult", 1.5)
+            desc = f"Vol Breakout ({s.timeframe}, {vol_mult:g}x vol) {usdt} USDT [{mode}]"
+        elif s.strategy_type == "macd":
+            usdt = s.params.get("usdt_amount", 30.0)
+            desc = f"MACD Trend ({s.timeframe}) {usdt} USDT [{mode}]"
+        elif s.strategy_type == "tp_ladder":
+            tp1 = s.params.get("tp1_pct", 5.0)
+            tp2 = s.params.get("tp2_pct", 10.0)
+            trail = s.params.get("trail_pct", 5.0)
+            desc = f"TP Ladder (+{tp1:g}% / +{tp2:g}% / {trail:g}% trail) [{mode}]"
         else:
             desc = (
                 f"GRID {fmt_num(s.params['lower'])}–{fmt_num(s.params['upper'])} "
@@ -616,7 +635,7 @@ def format_settings_submenu(
         f"Auto-Trading: <b>{engine_state}</b>\n"
         f"Max Order Cap: <code>{fmt_num(max_order_usdt, 2)} USDT</code>\n\n"
         f"• 🔄 DCA Plans: <b>{dca_count}</b>\n"
-        f"• 📈 EMA/Grid Bots: <b>{strat_count}</b>\n"
+        f"• 📈 Trading Bots: <b>{strat_count}</b>\n"
         f"• 🤖 Expert Advisor Bots: <b>{ea_count}</b>"
     )
 

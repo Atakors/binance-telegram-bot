@@ -1036,3 +1036,58 @@ async def test_custom_amount_buy_sell_chat_strategy_and_ea() -> None:
     await handlers.on_callback(cb_can, SimpleNamespace())
     assert "cancelled" in q_can.edit_message_text.call_args.args[0]
     storage.close()
+
+
+async def test_bot_store_and_new_strategy_commands() -> None:
+    settings = Settings(
+        _env_file=None,
+        ALLOWED_USER_IDS="100",
+        BINANCE_API_KEY="k",
+        BINANCE_API_SECRET="s",
+        MAX_ORDER_USDT=500.0,
+        CF_ANALYZER_URL="https://example.workers.dev",
+    )
+    storage = BotStorage(":memory:")
+    exchange = AsyncMock(spec=BinanceService)
+    exchange.normalize_symbol.return_value = "BTC/USDT"
+    btc_ticker = TickerInfo("BTC/USDT", 50000.0, 49995.0, 50005.0, 1.0, 50500.0, 49000.0, 400000.0)
+    exchange.get_ticker.return_value = btc_ticker
+    exchange.get_ohlcv.return_value = [[i * 3600000.0, 100.0, 101.0, 99.0, 100.0, 20.0] for i in range(30)]
+
+    handlers = BotHandlers(settings, exchange, PendingOrderStore(), storage)
+
+    # 1. Bot Store catalog -> pick dip_buy -> select BTCUSDT notify -> confirm
+    cb_store, q_store = _make_callback_update(100, "sub:bot_store")
+    await handlers.on_callback(cb_store, SimpleNamespace())
+    assert "Bot Store" in q_store.edit_message_text.call_args.args[0]
+
+    cb_pick, q_pick = _make_callback_update(100, "bstore:pick:dip_buy")
+    await handlers.on_callback(cb_pick, SimpleNamespace())
+    assert "Dip Buyer" in q_pick.edit_message_text.call_args.args[0]
+
+    cb_go, q_go = _make_callback_update(100, "bstore:go:dip_buy|BTCUSDT|notify")
+    await handlers.on_callback(cb_go, SimpleNamespace())
+    ok_cb = q_go.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    assert ok_cb.startswith("chatact:ok:")
+
+    cb_ok, q_ok = _make_callback_update(100, ok_cb)
+    await handlers.on_callback(cb_ok, SimpleNamespace())
+    assert "Dip Buyer" in q_ok.edit_message_text.call_args.args[0]
+
+    # 2. /strat dip, bb, breakout, macd, ladder CLI subcommands
+    for cmd_args in (
+        ["dip", "BTC", "4", "35", "notify"],
+        ["bb", "BTC", "1h", "25", "notify"],
+        ["breakout", "BTC", "1h", "40", "auto"],
+        ["macd", "BTC", "4h", "30", "notify"],
+        ["ladder", "BTC", "5", "10", "4", "notify"],
+    ):
+        u, r = _make_message_update(100)
+        await handlers.strat(u, SimpleNamespace(args=cmd_args))
+        assert "Created" in r.call_args.args[0]
+
+    types = [s.strategy_type for s in storage.list_strategies(100)]
+    assert types.count("dip_buy") == 2
+    for st in ("bb_bounce", "breakout", "macd", "tp_ladder"):
+        assert st in types
+    storage.close()

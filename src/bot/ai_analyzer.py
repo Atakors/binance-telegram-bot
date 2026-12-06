@@ -87,6 +87,10 @@ class SuggestedAction:
     trailing_pct: float | None = None
     strategy_id: int | None = None
     paused: bool | None = None
+    drop_pct: float | None = None
+    tp1_pct: float | None = None
+    tp2_pct: float | None = None
+    trail_pct: float | None = None
 
 
 @dataclass(frozen=True)
@@ -346,6 +350,10 @@ class CloudflareAiAnalyzer:
                 trailing_pct=_opt_float(raw_action.get("trailing_pct")),
                 strategy_id=_opt_int(raw_action.get("strategy_id")),
                 paused=_opt_bool(raw_action.get("paused")),
+                drop_pct=_opt_float(raw_action.get("drop_pct")),
+                tp1_pct=_opt_float(raw_action.get("tp1_pct")),
+                tp2_pct=_opt_float(raw_action.get("tp2_pct")),
+                trail_pct=_opt_float(raw_action.get("trail_pct")),
             )
 
         return ChatReply(

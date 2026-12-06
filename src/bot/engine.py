@@ -7,7 +7,7 @@ import contextlib
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Literal
 
 from bot.ai_analyzer import CloudflareAiAnalyzer, gather_ai_market_context
 from bot.config import Settings
@@ -82,12 +82,16 @@ class AutomationEngine:
         ]
         sl_tp_rules = self._storage.list_sl_tp(active_only=True)
         enabled_strats = self._storage.list_strategies(enabled_only=True)
-        grid_strats = [s for s in enabled_strats if s.strategy_type == "grid"]
+        tick_strats = [
+            s
+            for s in enabled_strats
+            if s.strategy_type in ("grid", "dip_buy", "tp_ladder")
+        ]
 
         symbols_needed = (
             [a.symbol for a in price_alerts]
             + [r.symbol for r in sl_tp_rules]
-            + [s.symbol for s in grid_strats]
+            + [s.symbol for s in tick_strats]
         )
         tickers = (
             await self._exchange.get_tickers_batch(symbols_needed)
@@ -297,6 +301,85 @@ class AutomationEngine:
                 await self._evaluate_grid(strat, prices, now)
             elif strat.strategy_type == "ea":
                 await self._evaluate_ea(strat, now)
+            elif strat.strategy_type == "dip_buy":
+                await self._evaluate_dip_buy(strat, prices, now)
+            elif strat.strategy_type == "bb_bounce":
+                await self._evaluate_bb_bounce(strat, now)
+            elif strat.strategy_type == "breakout":
+                await self._evaluate_breakout(strat, now)
+            elif strat.strategy_type == "macd":
+                await self._evaluate_macd(strat, now)
+            elif strat.strategy_type == "tp_ladder":
+                await self._evaluate_tp_ladder(strat, prices, now)
+
+    async def _execute_strategy_order(
+        self,
+        strat: StrategyConfig,
+        side: Literal["buy", "sell"],
+        usdt_amount: float,
+        ref_price: float,
+    ) -> str:
+        """Execute a USDT-sized spot order for a strategy and log it cleanly."""
+        try:
+            result = await self._exchange.execute_market_order_usdt(
+                strat.symbol, side, usdt_amount
+            )
+            filled = result.filled or result.amount
+            exec_price = result.average_price or ref_price
+            cost = result.cost or filled * exec_price
+            self._storage.log_trade(
+                user_id=strat.user_id,
+                symbol=result.symbol,
+                side=side,
+                amount=filled,
+                price=exec_price,
+                cost_usdt=cost,
+                source="strategy",
+                order_id=result.order_id,
+            )
+            return (
+                f"\n✅ Auto-{side.upper()}: <code>{esc(fmt_num(filled))}</code> "
+                f"@ <code>{esc(fmt_num(exec_price))}</code>"
+            )
+        except ExchangeError as exc:
+            return f"\n⚠️ Auto-trade failed: {esc(exc)}"
+
+    async def _finalize_directional_signal(
+        self,
+        strat: StrategyConfig,
+        signal: str,
+        title: str,
+        details: str,
+        ref_price: float,
+        now: float,
+    ) -> None:
+        """Persist signal state and fire alert/trade only on valid directional changes."""
+        if strat.last_signal is None:
+            self._storage.update_strategy_state(
+                strat.id, last_signal=signal, last_checked_ts=now
+            )
+            return
+
+        self._storage.update_strategy_state(
+            strat.id, last_signal=signal, last_checked_ts=now
+        )
+        if signal == strat.last_signal or signal not in ("bullish", "bearish"):
+            return
+
+        emoji = "🟢" if signal == "bullish" else "🔴"
+        msg = (
+            f"{emoji} <b>{esc(title)} (#{strat.id})</b>\n"
+            f"<b>{esc(strat.symbol)}</b> ({esc(strat.timeframe)}) flipped to "
+            f"<b>{esc(signal.upper())}</b>\n"
+            f"{details}"
+        )
+        if strat.auto_trade and not self.is_paused():
+            usdt_amount = float(strat.params.get("usdt_amount", 30.0))
+            side: Literal["buy", "sell"] = "buy" if signal == "bullish" else "sell"
+            msg += await self._execute_strategy_order(
+                strat, side, usdt_amount, ref_price
+            )
+        await self._safe_notify(strat.chat_id, msg)
 
     async def _evaluate_ema_rsi(self, strat: StrategyConfig, now: float) -> None:
         if now - strat.last_checked_ts < 60.0:
@@ -318,58 +401,272 @@ class AutomationEngine:
         else:
             signal = strat.last_signal or "neutral"
 
-        if strat.last_signal is None:
-            self._storage.update_strategy_state(
-                strat.id, last_signal=signal, last_checked_ts=now
-            )
-            return
-
-        self._storage.update_strategy_state(
-            strat.id, last_signal=signal, last_checked_ts=now
-        )
-
-        if signal == strat.last_signal or signal not in ("bullish", "bearish"):
-            return
-
-        emoji = "🟢" if signal == "bullish" else "🔴"
-        msg = (
-            f"{emoji} <b>EMA/RSI Crossover Signal (#{strat.id})</b>\n"
-            f"<b>{esc(strat.symbol)}</b> ({esc(strat.timeframe)}) flipped to "
-            f"<b>{esc(signal.upper())}</b>\n"
+        details = (
             f"Price: <code>{esc(fmt_num(ta.last_close))}</code> | "
             f"EMA9: <code>{esc(fmt_num(ta.ema_fast))}</code> | "
             f"EMA21: <code>{esc(fmt_num(ta.ema_slow))}</code> | "
             f"RSI: <code>{ta.rsi_14:.1f}</code>"
         )
+        await self._finalize_directional_signal(
+            strat, signal, "EMA/RSI Crossover Signal", details, ta.last_close, now
+        )
 
+    async def _evaluate_dip_buy(
+        self, strat: StrategyConfig, prices: dict[str, float], now: float
+    ) -> None:
+        """Track rolling peak price and buy or alert when price dips by drop_pct."""
+        price = prices.get(strat.symbol)
+        if price is None or price <= 0:
+            return
+
+        params = dict(strat.params)
+        drop_pct = float(params.get("drop_pct", 5.0))
+        usdt_amount = float(params.get("usdt_amount", 30.0))
+        cooldown_sec = float(params.get("cooldown_sec", 3600.0))
+        last_buy_ts = float(params.get("last_buy_ts", 0.0))
+        ref_high_raw = params.get("ref_high")
+
+        if ref_high_raw is None or price > float(ref_high_raw):
+            params["ref_high"] = price
+            self._storage.update_strategy_state(
+                strat.id,
+                last_signal=f"peak:{fmt_num(price)}",
+                last_checked_ts=now,
+                params=params,
+            )
+            return
+
+        ref_high = float(ref_high_raw)
+        trigger_price = ref_high * (1.0 - drop_pct / 100.0)
+        if price > trigger_price or (now - last_buy_ts) < cooldown_sec:
+            self._storage.update_strategy_state(strat.id, last_checked_ts=now)
+            return
+
+        params["ref_high"] = price
+        params["last_buy_ts"] = now
+        self._storage.update_strategy_state(
+            strat.id,
+            last_signal=f"dip@{fmt_num(price)}",
+            last_checked_ts=now,
+            params=params,
+        )
+        msg = (
+            f"📉 <b>Dip Buyer Signal (#{strat.id})</b>\n"
+            f"<b>{esc(strat.symbol)}</b> dropped <code>{drop_pct:g}%</code> "
+            f"from <code>${esc(fmt_num(ref_high))}</code> to <code>${esc(fmt_num(price))}</code>"
+        )
         if strat.auto_trade and not self.is_paused():
-            usdt_amount = float(strat.params.get("usdt_amount", 25.0))
-            side = "buy" if signal == "bullish" else "sell"
+            msg += await self._execute_strategy_order(
+                strat, "buy", usdt_amount, price
+            )
+        await self._safe_notify(strat.chat_id, msg)
+
+    async def _evaluate_bb_bounce(self, strat: StrategyConfig, now: float) -> None:
+        """Mean-reversion bot: buy at lower Bollinger Band (RSI < 35), sell at upper (RSI > 65)."""
+        if now - strat.last_checked_ts < 60.0:
+            return
+        try:
+            candles = await self._exchange.get_ohlcv(
+                strat.symbol, timeframe=strat.timeframe, limit=80
+            )
+            ta = analyze_ohlcv(strat.symbol, strat.timeframe, candles)
+        except Exception as exc:
+            logger.debug("BB Bounce check failed for #%d %s: %s", strat.id, strat.symbol, exc)
+            self._storage.update_strategy_state(strat.id, last_checked_ts=now)
+            return
+
+        if ta.last_close <= ta.bb_lower and ta.rsi_14 < 35.0:
+            signal = "bullish"
+        elif ta.last_close >= ta.bb_upper and ta.rsi_14 > 65.0:
+            signal = "bearish"
+        else:
+            signal = "neutral"
+
+        details = (
+            f"Price: <code>{esc(fmt_num(ta.last_close))}</code> | "
+            f"BB Lower/Upper: <code>{esc(fmt_num(ta.bb_lower))}</code> / "
+            f"<code>{esc(fmt_num(ta.bb_upper))}</code> | "
+            f"RSI: <code>{ta.rsi_14:.1f}</code>"
+        )
+        await self._finalize_directional_signal(
+            strat, signal, "Bollinger Bounce Signal", details, ta.last_close, now
+        )
+
+    async def _evaluate_breakout(self, strat: StrategyConfig, now: float) -> None:
+        """Breakout bot: trigger when close breaks prior 20-candle range with strong volume."""
+        if now - strat.last_checked_ts < 60.0:
+            return
+        try:
+            candles = await self._exchange.get_ohlcv(
+                strat.symbol, timeframe=strat.timeframe, limit=40
+            )
+        except Exception as exc:
+            logger.debug("Breakout check failed for #%d %s: %s", strat.id, strat.symbol, exc)
+            self._storage.update_strategy_state(strat.id, last_checked_ts=now)
+            return
+
+        if len(candles) < 22:
+            self._storage.update_strategy_state(strat.id, last_checked_ts=now)
+            return
+
+        prev = candles[-21:-1]
+        prev_high = max(float(c[2]) for c in prev)
+        prev_low = min(float(c[3]) for c in prev)
+        avg_vol = sum(float(c[5]) for c in prev) / len(prev)
+
+        cur_close = float(candles[-1][4])
+        cur_vol = float(candles[-1][5])
+        vol_ratio = (cur_vol / avg_vol) if avg_vol > 0 else 1.0
+        vol_mult = float(strat.params.get("vol_mult", 1.5))
+
+        if cur_close > prev_high and vol_ratio >= vol_mult:
+            signal = "bullish"
+        elif cur_close < prev_low and vol_ratio >= vol_mult:
+            signal = "bearish"
+        else:
+            signal = "neutral"
+
+        details = (
+            f"Price: <code>{esc(fmt_num(cur_close))}</code> | "
+            f"20-Bar High/Low: <code>{esc(fmt_num(prev_high))}</code> / "
+            f"<code>{esc(fmt_num(prev_low))}</code> | "
+            f"Vol: <code>{vol_ratio:.2f}x</code>"
+        )
+        await self._finalize_directional_signal(
+            strat, signal, "Volume Breakout Signal", details, cur_close, now
+        )
+
+    async def _evaluate_macd(self, strat: StrategyConfig, now: float) -> None:
+        """Trend bot: buy when MACD histogram > 0 above EMA 50; sell when MACD < 0."""
+        if now - strat.last_checked_ts < 60.0:
+            return
+        try:
+            candles = await self._exchange.get_ohlcv(
+                strat.symbol, timeframe=strat.timeframe, limit=80
+            )
+            ta = analyze_ohlcv(strat.symbol, strat.timeframe, candles)
+        except Exception as exc:
+            logger.debug("MACD check failed for #%d %s: %s", strat.id, strat.symbol, exc)
+            self._storage.update_strategy_state(strat.id, last_checked_ts=now)
+            return
+
+        if ta.macd_hist > 0 and ta.last_close > ta.ema_trend:
+            signal = "bullish"
+        elif ta.macd_hist < 0:
+            signal = "bearish"
+        else:
+            signal = strat.last_signal or "neutral"
+
+        details = (
+            f"Price: <code>{esc(fmt_num(ta.last_close))}</code> | "
+            f"EMA50: <code>{esc(fmt_num(ta.ema_trend))}</code> | "
+            f"MACD Hist: <code>{ta.macd_hist:.4f}</code>"
+        )
+        await self._finalize_directional_signal(
+            strat, signal, "MACD Trend Signal", details, ta.last_close, now
+        )
+
+    async def _evaluate_tp_ladder(
+        self, strat: StrategyConfig, prices: dict[str, float], now: float
+    ) -> None:
+        """Stepped profit-taker: scale out at +TP1%, +TP2%, then trail remaining balance."""
+        price = prices.get(strat.symbol)
+        if price is None or price <= 0:
+            return
+
+        params = dict(strat.params)
+        entry_raw = params.get("entry_price")
+        entry_price = float(entry_raw) if entry_raw else price
+        if not entry_raw:
+            params["entry_price"] = entry_price
+
+        tp1_pct = float(params.get("tp1_pct", 5.0))
+        tp2_pct = float(params.get("tp2_pct", 10.0))
+        trail_pct = float(params.get("trail_pct", 5.0))
+        step = int(params.get("step", 0))
+        highest = max(float(params.get("highest_price") or price), price)
+        params["highest_price"] = highest
+
+        async def _sell_fraction(fraction: float) -> str:
+            if not (strat.auto_trade and not self.is_paused()):
+                return ""
+            base_asset = strat.symbol.split("/")[0]
             try:
-                result = await self._exchange.execute_market_order_usdt(
-                    strat.symbol, side, usdt_amount
+                free_base = await self._exchange.get_free_balance(base_asset)
+                qty = free_base * fraction
+                if qty <= 0:
+                    return f"\n⚠️ No free {esc(base_asset)} balance to sell."
+                result = await self._exchange.execute_market_order_base(
+                    strat.symbol, "sell", qty, enforce_max_cap=False
                 )
                 filled = result.filled or result.amount
-                exec_price = result.average_price or ta.last_close
+                exec_price = result.average_price or price
                 cost = result.cost or filled * exec_price
                 self._storage.log_trade(
                     user_id=strat.user_id,
                     symbol=result.symbol,
-                    side=side,
+                    side="sell",
                     amount=filled,
                     price=exec_price,
                     cost_usdt=cost,
                     source="strategy",
                     order_id=result.order_id,
                 )
-                msg += (
-                    f"\n✅ Auto-{side.upper()}: <code>{esc(fmt_num(filled))}</code> "
-                    f"@ <code>{esc(fmt_num(exec_price))}</code>"
+                return (
+                    f"\n✅ Auto-Sold <code>{esc(fmt_num(filled))} {esc(base_asset)}</code> "
+                    f"@ <code>${esc(fmt_num(exec_price))}</code>"
                 )
             except ExchangeError as exc:
-                msg += f"\n⚠️ Auto-trade failed: {esc(exc)}"
+                return f"\n⚠️ Auto-sell failed: {esc(exc)}"
 
-        await self._safe_notify(strat.chat_id, msg)
+        tp1_target = entry_price * (1.0 + tp1_pct / 100.0)
+        tp2_target = entry_price * (1.0 + tp2_pct / 100.0)
+        trail_floor = highest * (1.0 - trail_pct / 100.0)
+
+        if step == 0 and price >= tp1_target:
+            params["step"] = 1
+            self._storage.update_strategy_state(
+                strat.id, last_signal="step_1_tp1", last_checked_ts=now, params=params
+            )
+            extra = await _sell_fraction(0.33)
+            await self._safe_notify(
+                strat.chat_id,
+                f"🪜 <b>TP Ladder Step 1 (#{strat.id}) — {esc(strat.symbol)}</b>\n"
+                f"Reached +{tp1_pct:g}% (<code>${esc(fmt_num(price))}</code>). "
+                f"Target 1 (33% take profit) hit!{extra}",
+            )
+            return
+
+        if step == 1 and price >= tp2_target:
+            params["step"] = 2
+            self._storage.update_strategy_state(
+                strat.id, last_signal="step_2_tp2", last_checked_ts=now, params=params
+            )
+            extra = await _sell_fraction(0.50)
+            await self._safe_notify(
+                strat.chat_id,
+                f"🪜 <b>TP Ladder Step 2 (#{strat.id}) — {esc(strat.symbol)}</b>\n"
+                f"Reached +{tp2_pct:g}% (<code>${esc(fmt_num(price))}</code>). "
+                f"Target 2 hit — now trailing final portion by <code>{trail_pct:g}%</code>!{extra}",
+            )
+            return
+
+        if step == 2 and price <= trail_floor:
+            params["step"] = 3
+            self._storage.update_strategy_state(
+                strat.id, last_signal="completed", last_checked_ts=now, params=params
+            )
+            extra = await _sell_fraction(1.0)
+            self._storage.toggle_strategy(strat.id, strat.user_id)
+            await self._safe_notify(
+                strat.chat_id,
+                f"🏁 <b>TP Ladder Completed (#{strat.id}) — {esc(strat.symbol)}</b>\n"
+                f"Final {trail_pct:g}% trailing stop hit at <code>${esc(fmt_num(price))}</code> "
+                f"(peak <code>${esc(fmt_num(highest))}</code>). Strategy disabled.{extra}",
+            )
+            return
+
+        self._storage.update_strategy_state(strat.id, last_checked_ts=now, params=params)
 
     async def _evaluate_grid(
         self, strat: StrategyConfig, prices: dict[str, float], now: float

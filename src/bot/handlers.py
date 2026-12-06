@@ -110,6 +110,11 @@ class _PendingChatAction:
     trailing_pct: float | None = None
     strategy_id: int | None = None
     paused: bool | None = None
+    drop_pct: float = 5.0
+    vol_mult: float = 1.5
+    tp1_pct: float = 5.0
+    tp2_pct: float = 10.0
+    trail_pct: float = 5.0
     expires_at: float = 0.0
 
 
@@ -908,6 +913,9 @@ class BotHandlers:
         markup = InlineKeyboardMarkup(
             [
                 [
+                    InlineKeyboardButton("🛒 Bot Store", callback_data="sub:bot_store"),
+                ],
+                [
                     InlineKeyboardButton("🔄 DCA Plans", callback_data="sub:dca"),
                     InlineKeyboardButton("📈 Strategies", callback_data="sub:strats"),
                 ],
@@ -918,6 +926,79 @@ class BotHandlers:
             ]
         )
         return text, markup
+
+    def _build_bot_store_submenu(self) -> tuple[str, InlineKeyboardMarkup]:
+        """Build the guided Bot Store catalog screen."""
+        text = (
+            "🛒 <b>Bot Store — Pick a Bot</b>\n"
+            "━━━━━━━━━━━━━━━\n"
+            "• 📉 <b>Dip Buyer</b> — Buys pullbacks when price drops X% from peak.\n"
+            "• 🎯 <b>Bollinger Bounce</b> — Buys oversold dips, sells overheated rallies.\n"
+            "• 🚀 <b>Volume Breakout</b> — Catches strong breakouts above 20-bar high.\n"
+            "• 📊 <b>MACD Trend</b> — Rides smooth uptrends above the 50 EMA.\n"
+            "• 🪜 <b>Profit-Taker Ladder</b> — Sells in steps (+5%, +10%) + trailing stop.\n"
+            "• 📈 <b>EMA/RSI Crossover</b> — Classic fast vs medium trend crossover."
+        )
+        markup = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("📉 Dip Buyer", callback_data="bstore:pick:dip_buy"),
+                    InlineKeyboardButton("🎯 Bollinger Bounce", callback_data="bstore:pick:bb_bounce"),
+                ],
+                [
+                    InlineKeyboardButton("🚀 Volume Breakout", callback_data="bstore:pick:breakout"),
+                    InlineKeyboardButton("📊 MACD Trend", callback_data="bstore:pick:macd"),
+                ],
+                [
+                    InlineKeyboardButton("🪜 Profit Ladder", callback_data="bstore:pick:tp_ladder"),
+                    InlineKeyboardButton("📈 EMA / RSI", callback_data="bstore:pick:ema_rsi"),
+                ],
+                [
+                    InlineKeyboardButton("🤖 My Strategies", callback_data="sub:strats"),
+                    InlineKeyboardButton("⬅️ Settings", callback_data="sub:settings"),
+                ],
+            ]
+        )
+        return text, markup
+
+    def _build_bot_store_coin_picker(
+        self, user_id: int, bot_type: str
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        """Build coin + Notify/Auto picker for a selected Bot Store strategy."""
+        titles = {
+            "dip_buy": ("📉 Dip Buyer", "Buys when price drops 5% below recent peak."),
+            "bb_bounce": ("🎯 Bollinger Bounce", "Buys lower band dips (RSI < 35), sells upper band highs."),
+            "breakout": ("🚀 Volume Breakout", "Trades strong 20-candle breakouts with 1.5x volume."),
+            "macd": ("📊 MACD Trend", "Follows MACD shifts aligned with the 50 EMA trend."),
+            "tp_ladder": ("🪜 Profit-Taker Ladder", "Takes profit at +5%, +10%, then trails 5%."),
+            "ema_rsi": ("📈 EMA/RSI Crossover", "Trades EMA 9/21 crossovers confirmed by RSI."),
+        }
+        title, summary = titles.get(bot_type, ("🤖 Trading Bot", "Automated strategy."))
+        watchlist = self._storage.get_watchlist(user_id)
+        text = (
+            f"{title}\n"
+            "━━━━━━━━━━━━━━━\n"
+            f"{summary}\n\n"
+            "Pick a coin below (<b>Notify</b> = alert only, <b>Auto</b> = live order preview):"
+        )
+        rows: list[list[InlineKeyboardButton]] = []
+        for sym in watchlist[:4]:
+            compact = sym.replace("/", "")
+            base = sym.split("/")[0]
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"🔔 {base} Notify",
+                        callback_data=f"bstore:go:{bot_type}|{compact}|notify",
+                    ),
+                    InlineKeyboardButton(
+                        f"🤖 {base} Auto",
+                        callback_data=f"bstore:go:{bot_type}|{compact}|auto",
+                    ),
+                ]
+            )
+        rows.append([InlineKeyboardButton("⬅️ Back to Bot Store", callback_data="sub:bot_store")])
+        return text, InlineKeyboardMarkup(rows)
 
     def _build_chat_hub(self, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         """Build the interactive AI Chat hub screen and quick-prompt keyboard."""
@@ -1081,6 +1162,15 @@ class BotHandlers:
                     "ea": "ea",
                     "ai_ea": "ea",
                     "ai": "ea",
+                    "dip": "dip_buy",
+                    "dip_buy": "dip_buy",
+                    "bb": "bb_bounce",
+                    "bollinger": "bb_bounce",
+                    "bb_bounce": "bb_bounce",
+                    "breakout": "breakout",
+                    "macd": "macd",
+                    "ladder": "tp_ladder",
+                    "tp_ladder": "tp_ladder",
                 }
                 stype = stype_map.get(raw_stype, "ema_rsi")
                 raw_tf = (getattr(suggested_action, "timeframe", None) or "1h").lower()
@@ -1091,6 +1181,22 @@ class BotHandlers:
                 upper = getattr(suggested_action, "upper", None)
                 raw_levels = getattr(suggested_action, "levels", None) or 5
                 levels = max(2, min(50, int(raw_levels)))
+                drop_pct = max(
+                    1.0,
+                    min(50.0, float(getattr(suggested_action, "drop_pct", None) or 5.0)),
+                )
+                tp1_pct = max(
+                    1.0,
+                    min(200.0, float(getattr(suggested_action, "tp1_pct", None) or 5.0)),
+                )
+                tp2_pct = max(
+                    tp1_pct + 1.0,
+                    min(500.0, float(getattr(suggested_action, "tp2_pct", None) or 10.0)),
+                )
+                trail_pct = max(
+                    1.0,
+                    min(30.0, float(getattr(suggested_action, "trail_pct", None) or 5.0)),
+                )
 
                 if stype == "grid":
                     if (
@@ -1108,6 +1214,10 @@ class BotHandlers:
                         timeframe = "tick"
                         lower = float(lower)
                         upper = float(upper)
+                elif stype in ("dip_buy", "tp_ladder"):
+                    timeframe = "tick"
+                    lower = None
+                    upper = None
                 else:
                     timeframe = raw_tf if raw_tf in valid_tfs else "1h"
                     lower = None
@@ -1126,9 +1236,22 @@ class BotHandlers:
                         lower=lower,
                         upper=upper,
                         levels=levels,
+                        drop_pct=drop_pct,
+                        tp1_pct=tp1_pct,
+                        tp2_pct=tp2_pct,
+                        trail_pct=trail_pct,
                     )
                 )
-                labels = {"ema_rsi": "EMA+RSI", "grid": "Grid", "ea": "Auto-EA"}
+                labels = {
+                    "ema_rsi": "EMA+RSI",
+                    "grid": "Grid",
+                    "ea": "Auto-EA",
+                    "dip_buy": "Dip Buyer",
+                    "bb_bounce": "BB Bounce",
+                    "breakout": "Breakout",
+                    "macd": "MACD Trend",
+                    "tp_ladder": "TP Ladder",
+                }
                 rows.append(
                     [
                         InlineKeyboardButton(
@@ -2091,6 +2214,150 @@ class BotHandlers:
             )
             return
 
+        if sub in ("bb", "breakout", "macd"):
+            if len(args) not in (4, 5):
+                await self._reply(
+                    update,
+                    f"Usage: <code>/strat {sub} &lt;symbol&gt; &lt;tf&gt; &lt;usdt&gt; [auto|notify]</code>\n"
+                    f"Example: <code>/strat {sub} BTC 1h 30 notify</code>",
+                )
+                return
+            mode_arg = args[4].lower() if len(args) == 5 else "notify"
+            if mode_arg not in ("auto", "notify"):
+                await self._reply(update, "❌ Mode must be 'auto' or 'notify'.")
+                return
+            try:
+                symbol = self._exchange.normalize_symbol(args[1])
+                tf = args[2].lower()
+                usdt_amt = float(args[3])
+                if usdt_amt <= 0 or usdt_amt > self._settings.max_order_usdt:
+                    raise ValueError(
+                        f"USDT amount must be > 0 and <= MAX_ORDER_USDT ({self._settings.max_order_usdt:.2f})."
+                    )
+                await self._exchange.get_ohlcv(symbol, timeframe=tf, limit=25)
+            except (ExchangeError, ValueError) as exc:
+                await self._reply(update, f"❌ {esc(exc)}")
+                return
+
+            stype_map = {
+                "bb": ("bb_bounce", "Bollinger Bounce"),
+                "breakout": ("breakout", "Volume Breakout"),
+                "macd": ("macd", "MACD Trend"),
+            }
+            stype_key, label = stype_map[sub]
+            params: dict[str, Any] = {"usdt_amount": usdt_amt}
+            if stype_key == "breakout":
+                params["vol_mult"] = 1.5
+            strat_cfg = self._storage.add_strategy(
+                user_id=user.id,
+                chat_id=chat.id,
+                strategy_type=stype_key,  # type: ignore[arg-type]
+                symbol=symbol,
+                timeframe=tf,
+                params=params,
+                auto_trade=(mode_arg == "auto"),
+            )
+            await self._reply(
+                update,
+                f"🤖 <b>{label} #{strat_cfg.id} Created</b>\n"
+                f"<b>{esc(symbol)}</b> ({esc(tf)}) | Size: <code>{usdt_amt:g} USDT</code> | "
+                f"Mode: <b>{mode_arg.upper()}</b>",
+            )
+            return
+
+        if sub == "dip":
+            if len(args) not in (4, 5):
+                await self._reply(
+                    update,
+                    "Usage: <code>/strat dip &lt;symbol&gt; &lt;drop_pct&gt; &lt;usdt&gt; [auto|notify]</code>\n"
+                    "Example: <code>/strat dip SOL 5 30 notify</code>",
+                )
+                return
+            mode_arg = args[4].lower() if len(args) == 5 else "notify"
+            if mode_arg not in ("auto", "notify"):
+                await self._reply(update, "❌ Mode must be 'auto' or 'notify'.")
+                return
+            try:
+                symbol = self._exchange.normalize_symbol(args[1])
+                drop_pct = float(args[2])
+                usdt_amt = float(args[3])
+                if not (0.5 <= drop_pct <= 50.0):
+                    raise ValueError("Drop percentage must be between 0.5 and 50.")
+                if usdt_amt <= 0 or usdt_amt > self._settings.max_order_usdt:
+                    raise ValueError(
+                        f"USDT amount must be > 0 and <= MAX_ORDER_USDT ({self._settings.max_order_usdt:.2f})."
+                    )
+            except (ExchangeError, ValueError) as exc:
+                await self._reply(update, f"❌ {esc(exc)}")
+                return
+
+            strat_cfg = self._storage.add_strategy(
+                user_id=user.id,
+                chat_id=chat.id,
+                strategy_type="dip_buy",
+                symbol=symbol,
+                timeframe="tick",
+                params={"drop_pct": drop_pct, "usdt_amount": usdt_amt},
+                auto_trade=(mode_arg == "auto"),
+            )
+            await self._reply(
+                update,
+                f"📉 <b>Dip Buyer #{strat_cfg.id} Created</b>\n"
+                f"<b>{esc(symbol)}</b> (-{drop_pct:g}% dip) | Size: <code>{usdt_amt:g} USDT</code> | "
+                f"Mode: <b>{mode_arg.upper()}</b>",
+            )
+            return
+
+        if sub == "ladder":
+            if len(args) not in (5, 6):
+                await self._reply(
+                    update,
+                    "Usage: <code>/strat ladder &lt;symbol&gt; &lt;tp1%&gt; &lt;tp2%&gt; &lt;trail%&gt; [auto|notify]</code>\n"
+                    "Example: <code>/strat ladder SOL 5 10 5 notify</code>",
+                )
+                return
+            mode_arg = args[5].lower() if len(args) == 6 else "notify"
+            if mode_arg not in ("auto", "notify"):
+                await self._reply(update, "❌ Mode must be 'auto' or 'notify'.")
+                return
+            try:
+                symbol = self._exchange.normalize_symbol(args[1])
+                tp1_pct = float(args[2])
+                tp2_pct = float(args[3])
+                trail_pct = float(args[4])
+                if tp1_pct <= 0 or tp2_pct <= tp1_pct:
+                    raise ValueError("Require 0 < tp1% < tp2%.")
+                if not (1.0 <= trail_pct <= 30.0):
+                    raise ValueError("Trail % must be between 1 and 30.")
+                ticker = await self._exchange.get_ticker(symbol)
+            except (ExchangeError, ValueError) as exc:
+                await self._reply(update, f"❌ {esc(exc)}")
+                return
+
+            strat_cfg = self._storage.add_strategy(
+                user_id=user.id,
+                chat_id=chat.id,
+                strategy_type="tp_ladder",
+                symbol=symbol,
+                timeframe="tick",
+                params={
+                    "entry_price": ticker.last,
+                    "highest_price": ticker.last,
+                    "tp1_pct": tp1_pct,
+                    "tp2_pct": tp2_pct,
+                    "trail_pct": trail_pct,
+                    "step": 0,
+                },
+                auto_trade=(mode_arg == "auto"),
+            )
+            await self._reply(
+                update,
+                f"🪜 <b>TP Ladder #{strat_cfg.id} Created</b>\n"
+                f"<b>{esc(symbol)}</b> (+{tp1_pct:g}% / +{tp2_pct:g}% / {trail_pct:g}% trail) "
+                f"from <code>${esc(fmt_num(ticker.last))}</code> | Mode: <b>{mode_arg.upper()}</b>",
+            )
+            return
+
         if sub in ("toggle", "del") and len(args) == 2:
             try:
                 strat_id = int(args[1])
@@ -2119,8 +2386,10 @@ class BotHandlers:
         await self._reply(
             update,
             "Usage:\n"
-            "• <code>/strat ema &lt;symbol&gt; &lt;tf&gt; &lt;usdt&gt; [auto|notify]</code>\n"
-            "• <code>/strat grid &lt;symbol&gt; &lt;lower&gt; &lt;upper&gt; &lt;levels&gt; &lt;usdt&gt;</code>\n"
+            "• <code>/strat dip &lt;sym&gt; &lt;drop%&gt; &lt;usdt&gt; [auto|notify]</code>\n"
+            "• <code>/strat bb|breakout|macd|ema &lt;sym&gt; &lt;tf&gt; &lt;usdt&gt; [auto|notify]</code>\n"
+            "• <code>/strat ladder &lt;sym&gt; &lt;tp1%&gt; &lt;tp2%&gt; &lt;trail%&gt; [auto|notify]</code>\n"
+            "• <code>/strat grid &lt;sym&gt; &lt;lower&gt; &lt;upper&gt; &lt;levels&gt; &lt;usdt&gt;</code>\n"
             "• <code>/strat list | toggle &lt;id&gt; | del &lt;id&gt;</code>",
         )
 
@@ -2295,6 +2564,10 @@ class BotHandlers:
 
         if action == "camt":
             await self._cb_custom_amount(query, user.id, parts)
+            return
+
+        if action == "bstore":
+            await self._cb_bot_store(query, user.id, parts)
             return
 
         if action == "qb" and len(parts) == 3:
@@ -2738,10 +3011,19 @@ class BotHandlers:
             rows.append([InlineKeyboardButton("⬅️ Bots & Settings", callback_data="sub:settings")])
             await self._safe_edit(query, text, reply_markup=InlineKeyboardMarkup(rows))
             return
+        if view == "bot_store":
+            text, markup = self._build_bot_store_submenu()
+            await self._safe_edit(query, text, reply_markup=markup)
+            return
         if view == "strats":
             text, markup = self._build_strat_view(user_id)
             rows = list(markup.inline_keyboard) if markup else []
-            rows.append([InlineKeyboardButton("⬅️ Bots & Settings", callback_data="sub:settings")])
+            rows.append(
+                [
+                    InlineKeyboardButton("🛒 Bot Store", callback_data="sub:bot_store"),
+                    InlineKeyboardButton("⬅️ Bots & Settings", callback_data="sub:settings"),
+                ]
+            )
             await self._safe_edit(query, text, reply_markup=InlineKeyboardMarkup(rows))
             return
         if view == "coin" and len(parts) == 3:
@@ -2933,20 +3215,95 @@ class BotHandlers:
                         f"Size: <code>{pending.usdt:g} USDT</code> | Mode: <b>{mode_lbl}</b>"
                     )
                 else:
-                    strat_cfg = self._storage.add_strategy(
-                        user_id=user_id,
-                        chat_id=pending.chat_id,
-                        strategy_type="ema_rsi",
-                        symbol=pending.symbol,
-                        timeframe=pending.timeframe,
-                        params={"usdt_amount": pending.usdt},
-                        auto_trade=pending.auto_trade,
-                    )
+                    strat_cfg = None
+                    if stype == "dip_buy":
+                        strat_cfg = self._storage.add_strategy(
+                            user_id=user_id,
+                            chat_id=pending.chat_id,
+                            strategy_type="dip_buy",
+                            symbol=pending.symbol,
+                            timeframe="tick",
+                            params={"drop_pct": pending.drop_pct, "usdt_amount": pending.usdt},
+                            auto_trade=pending.auto_trade,
+                        )
+                        title = f"📉 <b>Dip Buyer #{strat_cfg.id} Activated</b>"
+                        detail = f"(-{pending.drop_pct:g}% dip) | Size: <code>{pending.usdt:g} USDT</code>"
+                    elif stype == "bb_bounce":
+                        strat_cfg = self._storage.add_strategy(
+                            user_id=user_id,
+                            chat_id=pending.chat_id,
+                            strategy_type="bb_bounce",
+                            symbol=pending.symbol,
+                            timeframe=pending.timeframe,
+                            params={"usdt_amount": pending.usdt},
+                            auto_trade=pending.auto_trade,
+                        )
+                        title = f"🎯 <b>Bollinger Bounce #{strat_cfg.id} Activated</b>"
+                        detail = f"({esc(pending.timeframe)}) | Size: <code>{pending.usdt:g} USDT</code>"
+                    elif stype == "breakout":
+                        strat_cfg = self._storage.add_strategy(
+                            user_id=user_id,
+                            chat_id=pending.chat_id,
+                            strategy_type="breakout",
+                            symbol=pending.symbol,
+                            timeframe=pending.timeframe,
+                            params={"usdt_amount": pending.usdt, "vol_mult": pending.vol_mult},
+                            auto_trade=pending.auto_trade,
+                        )
+                        title = f"🚀 <b>Volume Breakout #{strat_cfg.id} Activated</b>"
+                        detail = f"({esc(pending.timeframe)}) | Size: <code>{pending.usdt:g} USDT</code>"
+                    elif stype == "macd":
+                        strat_cfg = self._storage.add_strategy(
+                            user_id=user_id,
+                            chat_id=pending.chat_id,
+                            strategy_type="macd",
+                            symbol=pending.symbol,
+                            timeframe=pending.timeframe,
+                            params={"usdt_amount": pending.usdt},
+                            auto_trade=pending.auto_trade,
+                        )
+                        title = f"📊 <b>MACD Trend #{strat_cfg.id} Activated</b>"
+                        detail = f"({esc(pending.timeframe)}) | Size: <code>{pending.usdt:g} USDT</code>"
+                    elif stype == "tp_ladder":
+                        entry_px: float | None = None
+                        try:
+                            entry_px = (await self._exchange.get_ticker(pending.symbol)).last
+                        except ExchangeError:
+                            entry_px = None
+                        strat_cfg = self._storage.add_strategy(
+                            user_id=user_id,
+                            chat_id=pending.chat_id,
+                            strategy_type="tp_ladder",
+                            symbol=pending.symbol,
+                            timeframe="tick",
+                            params={
+                                "entry_price": entry_px,
+                                "highest_price": entry_px,
+                                "tp1_pct": pending.tp1_pct,
+                                "tp2_pct": pending.tp2_pct,
+                                "trail_pct": pending.trail_pct,
+                                "step": 0,
+                            },
+                            auto_trade=pending.auto_trade,
+                        )
+                        title = f"🪜 <b>TP Ladder #{strat_cfg.id} Activated</b>"
+                        detail = f"(+{pending.tp1_pct:g}% / +{pending.tp2_pct:g}% / {pending.trail_pct:g}% trail)"
+                    else:
+                        strat_cfg = self._storage.add_strategy(
+                            user_id=user_id,
+                            chat_id=pending.chat_id,
+                            strategy_type="ema_rsi",
+                            symbol=pending.symbol,
+                            timeframe=pending.timeframe,
+                            params={"usdt_amount": pending.usdt},
+                            auto_trade=pending.auto_trade,
+                        )
+                        title = f"🤖 <b>EMA/RSI Strategy #{strat_cfg.id} Activated</b>"
+                        detail = f"({esc(pending.timeframe)}) | Size: <code>{pending.usdt:g} USDT</code>"
                     mode_lbl = "AUTO" if pending.auto_trade else "NOTIFY"
                     msg_text = (
-                        f"🤖 <b>EMA/RSI Strategy #{strat_cfg.id} Activated</b>\n"
-                        f"<b>{esc(pending.symbol)}</b> ({esc(pending.timeframe)}) | "
-                        f"Size: <code>{pending.usdt:g} USDT</code> | Mode: <b>{mode_lbl}</b>"
+                        f"{title}\n"
+                        f"<b>{esc(pending.symbol)}</b> {detail} | Mode: <b>{mode_lbl}</b>"
                     )
                 await self._safe_edit(
                     query,
@@ -3174,6 +3531,45 @@ class BotHandlers:
                     f"• Min Confidence: <code>70%</code>\n"
                     f"• Mode: <b>{mode_str}</b>"
                 )
+            elif stype == "dip_buy":
+                desc = (
+                    f"📉 <b>Preview Dip Buyer Bot</b>\n"
+                    f"• Coin: <b>{esc(pending.symbol)}</b>\n"
+                    f"• Trigger: Drop of <code>{pending.drop_pct:g}%</code> below recent peak\n"
+                    f"• Order Size: <code>{pending.usdt:g} USDT</code>\n"
+                    f"• Mode: <b>{mode_str}</b>"
+                )
+            elif stype == "bb_bounce":
+                desc = (
+                    f"🎯 <b>Preview Bollinger Bounce Bot</b>\n"
+                    f"• Coin: <b>{esc(pending.symbol)}</b> ({esc(pending.timeframe)})\n"
+                    f"• Order Size: <code>{pending.usdt:g} USDT</code>\n"
+                    f"• Mode: <b>{mode_str}</b>"
+                )
+            elif stype == "breakout":
+                desc = (
+                    f"🚀 <b>Preview Volume Breakout Bot</b>\n"
+                    f"• Coin: <b>{esc(pending.symbol)}</b> ({esc(pending.timeframe)})\n"
+                    f"• Volume Filter: <code>≥{pending.vol_mult:g}x avg</code>\n"
+                    f"• Order Size: <code>{pending.usdt:g} USDT</code>\n"
+                    f"• Mode: <b>{mode_str}</b>"
+                )
+            elif stype == "macd":
+                desc = (
+                    f"📊 <b>Preview MACD Trend Bot</b>\n"
+                    f"• Coin: <b>{esc(pending.symbol)}</b> ({esc(pending.timeframe)})\n"
+                    f"• Order Size: <code>{pending.usdt:g} USDT</code>\n"
+                    f"• Mode: <b>{mode_str}</b>"
+                )
+            elif stype == "tp_ladder":
+                desc = (
+                    f"🪜 <b>Preview Profit-Taker Ladder</b>\n"
+                    f"• Coin: <b>{esc(pending.symbol)}</b>\n"
+                    f"• Steps: <code>+{pending.tp1_pct:g}%</code> (33%), "
+                    f"<code>+{pending.tp2_pct:g}%</code> (50% of rest), "
+                    f"then <code>{pending.trail_pct:g}%</code> trail\n"
+                    f"• Mode: <b>{mode_str}</b>"
+                )
             else:
                 desc = (
                     f"📈 <b>Preview EMA 9/21 + RSI Strategy</b>\n"
@@ -3243,7 +3639,7 @@ class BotHandlers:
                 InlineKeyboardButton("❌ Cancel", callback_data=f"chatact:no:{token}"),
             ]
         ]
-        if pending.action_type in ("add_strat", "add_dca"):
+        if pending.action_type in ("add_strat", "add_dca") and pending.strategy_type != "tp_ladder":
             kb_rows.append(
                 [
                     InlineKeyboardButton(
@@ -3252,6 +3648,46 @@ class BotHandlers:
                 ]
             )
         return desc, InlineKeyboardMarkup(kb_rows)
+
+    async def _cb_bot_store(
+        self, query, user_id: int, parts: list[str]
+    ) -> None:
+        sub = parts[1] if len(parts) > 1 else ""
+        if sub == "pick" and len(parts) == 3:
+            text, markup = self._build_bot_store_coin_picker(user_id, parts[2])
+            await self._safe_edit(query, text, reply_markup=markup)
+            return
+
+        if sub == "go" and len(parts) == 3:
+            spec_parts = parts[2].split("|")
+            if len(spec_parts) != 3:
+                await self._safe_edit(query, "⚠️ Invalid bot selection.")
+                return
+            bot_type, compact, mode_str = spec_parts
+            try:
+                symbol = self._exchange.normalize_symbol(compact)
+            except ExchangeError as exc:
+                await self._safe_edit(query, f"❌ {esc(exc)}")
+                return
+            auto_trade = mode_str == "auto"
+            timeframe = "tick" if bot_type in ("dip_buy", "tp_ladder") else "1h"
+            usdt = min(30.0, float(self._settings.max_order_usdt))
+            pending = _PendingChatAction(
+                user_id=user_id,
+                chat_id=user_id,
+                action_type="add_strat",
+                symbol=symbol,
+                usdt=usdt,
+                strategy_type=bot_type,
+                timeframe=timeframe,
+                auto_trade=auto_trade,
+            )
+            token = self._create_pending_chat_action(pending)
+            desc, markup = self._build_chat_action_preview(pending, token)
+            await self._safe_edit(query, desc, reply_markup=markup)
+            return
+
+        await self._safe_edit(query, "⚠️ Unknown Bot Store option.")
 
     async def _cb_custom_amount(
         self, query, user_id: int, parts: list[str]

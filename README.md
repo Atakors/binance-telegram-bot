@@ -11,7 +11,7 @@ An async, SQLite-backed Telegram trading & automation suite for **Binance Spot T
 - **Smart Alerts**: One-shot Price (`/alert`) and RSI(14) (`/rsialert`) alerts pushed directly to Telegram.
 - **Trading Bots**:
   - **Recurring DCA** (`/dca`): Fixed-USDT auto-buys on intervals (`15m`, `1h`, `4h`, `1d`, `1w`) with average entry tracking.
-  - **EMA/RSI Crossover & Grid Bots** (`/strat`): Notify-only or auto-executing strategies persisted in SQLite.
+  - **Automated Bots (`/strat`) & Guided Bot Store**: Dip Buyer (`dip`), Bollinger Bounce (`bb`), Volume Breakout (`breakout`), MACD Trend (`macd`), Profit-Taker Ladder (`ladder`), EMA/RSI Crossover (`ema`), and Grid Bots (`grid`) — notify-only or auto-executing and persisted in SQLite + Cloudflare KV.
 - **Portfolio PnL & Daily Digest**: Weighted-average realized & unrealized PnL (`/pnl`) and scheduled UTC daily summaries (`/digest`).
 - **Free Cloud State Persistence**: Automatically backs up and restores `data/bot.db` via Cloudflare KV (`/state` on your Worker) so strategies, SL/TP rules, alerts, DCA plans, chat memory, and trade history survive Render redeploys.
 - **Safety First**: Testnet default (`BINANCE_MODE=testnet`), Telegram user whitelist (`ALLOWED_USER_IDS`), per-order cap (`MAX_ORDER_USDT`), inline confirmation buttons on manual trades & `/cancelall`, and an emergency `/pause` kill switch.
@@ -49,7 +49,7 @@ An async, SQLite-backed Telegram trading & automation suite for **Binance Spot T
 | **SL / TP / Trail** | `/sltp <sym> <amt> <sl> [tp]`, `/trail <sym> <amt> <pct> [tp]`, `/rules` | `/trail BTC 0.001 5` |
 | **Alerts** | `/alert <sym> <above\|below> <price>`, `/rsialert <sym> <above\|below> <lvl> [tf]`, `/alerts` | `/rsialert BTC below 30 15m` |
 | **DCA** | `/dca add <sym> <usdt> <interval>`, `/dca list\|toggle\|del` | `/dca add BTC 25 1d` |
-| **Strategies** | `/strat ema <sym> <tf> <usdt> [auto\|notify]`, `/strat grid <sym> <lo> <hi> <lvls> <usdt>` | `/strat grid BTC 58000 66000 5 25` |
+| **Strategies** | `/strat dip\|bb\|breakout\|macd\|ladder\|ema\|grid ...` | `/strat dip SOL 5 30 notify` |
 | **PnL & Digest** | `/balance`, `/history [sym]`, `/pnl`, `/digest <HH:MM\|off>` | `/pnl`, `/digest 08:00` |
 | **Safety** | `/pause`, `/resume`, `/whoami` | `/pause` |
 

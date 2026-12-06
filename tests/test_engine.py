@@ -368,3 +368,128 @@ async def test_autonomous_ea_strategy() -> None:
     assert len(notifications) == 2
     storage.delete_strategy(notify_strat.id, 1)
     storage.close()
+
+
+async def test_five_new_trading_bots() -> None:
+    storage = BotStorage(":memory:")
+    exchange = AsyncMock(spec=BinanceService)
+    settings = Settings(
+        _env_file=None,
+        BINANCE_API_KEY="k",
+        BINANCE_API_SECRET="s",
+        MAX_ORDER_USDT=500.0,
+        AUTO_TRADE_ENABLED=True,
+    )
+    notifications: list[tuple[int, str]] = []
+
+    async def notify(chat_id: int, text: str) -> None:
+        notifications.append((chat_id, text))
+
+    exchange.get_free_balance.return_value = 3.0
+    exchange.execute_market_order_usdt.return_value = OrderResult(
+        order_id="b-1",
+        symbol="BTC/USDT",
+        side="buy",
+        order_type="market",
+        status="closed",
+        amount=0.001,
+        filled=0.001,
+        average_price=50000.0,
+        cost=50.0,
+    )
+    exchange.execute_market_order_base.return_value = OrderResult(
+        order_id="s-1",
+        symbol="SOL/USDT",
+        side="sell",
+        order_type="market",
+        status="closed",
+        amount=1.0,
+        filled=1.0,
+        average_price=110.0,
+        cost=110.0,
+    )
+
+    # 1. Dip Buyer: peak 100 -> drops 6% to 94 -> triggers buy
+    dip = storage.add_strategy(
+        1, 10, "dip_buy", "BTC/USDT", "tick", {"drop_pct": 5.0, "usdt_amount": 30.0}, auto_trade=True
+    )
+    # 2. TP Ladder: entry 100 -> +6% TP1 -> +11% TP2 -> -6% trail completes
+    ladder = storage.add_strategy(
+        1,
+        10,
+        "tp_ladder",
+        "SOL/USDT",
+        "tick",
+        {"entry_price": 100.0, "highest_price": 100.0, "tp1_pct": 5.0, "tp2_pct": 10.0, "trail_pct": 5.0, "step": 0},
+        auto_trade=True,
+    )
+
+    engine = AutomationEngine(settings, exchange, storage, notify)
+    exchange.get_tickers_batch.return_value = {
+        "BTC/USDT": _ticker("BTC/USDT", 100.0),
+        "SOL/USDT": _ticker("SOL/USDT", 100.0),
+    }
+    await engine.run_tick(now=1000.0)
+    assert any(s.id == dip.id and s.params.get("ref_high") == 100.0 for s in storage.list_strategies(1))
+
+    exchange.get_tickers_batch.return_value = {
+        "BTC/USDT": _ticker("BTC/USDT", 94.0),
+        "SOL/USDT": _ticker("SOL/USDT", 106.0),
+    }
+    await engine.run_tick(now=5000.0)
+    exchange.execute_market_order_usdt.assert_awaited_once_with("BTC/USDT", "buy", 30.0)
+    assert any("Dip Buyer Signal" in n[1] for n in notifications)
+    assert any("TP Ladder Step 1" in n[1] for n in notifications)
+
+    exchange.get_tickers_batch.return_value = {
+        "BTC/USDT": _ticker("BTC/USDT", 95.0),
+        "SOL/USDT": _ticker("SOL/USDT", 111.0),
+    }
+    await engine.run_tick(now=5010.0)
+    assert any("TP Ladder Step 2" in n[1] for n in notifications)
+
+    exchange.get_tickers_batch.return_value = {
+        "BTC/USDT": _ticker("BTC/USDT", 95.0),
+        "SOL/USDT": _ticker("SOL/USDT", 104.0),
+    }
+    await engine.run_tick(now=5020.0)
+    assert any("TP Ladder Completed" in n[1] for n in notifications)
+    ladder_after = next(s for s in storage.list_strategies(1, enabled_only=False) if s.id == ladder.id)
+    assert ladder_after.enabled is False
+    storage.delete_strategy(dip.id, 1)
+
+    # 3-5. Bollinger Bounce, Volume Breakout, and MACD Trend
+    bb_strat = storage.add_strategy(1, 10, "bb_bounce", "BTC/USDT", "1h", {"usdt_amount": 25.0}, auto_trade=False)
+    brk_strat = storage.add_strategy(1, 10, "breakout", "BTC/USDT", "1h", {"usdt_amount": 25.0, "vol_mult": 1.5}, auto_trade=False)
+    macd_strat = storage.add_strategy(1, 10, "macd", "BTC/USDT", "1h", {"usdt_amount": 25.0}, auto_trade=False)
+
+    # Seed neutral/flat first tick (60 flat bars around 100)
+    flat_candles = [[i * 3600000.0, 100.0, 101.0, 99.0, 100.0, 10.0] for i in range(60)]
+    exchange.get_tickers_batch.return_value = {"BTC/USDT": _ticker("BTC/USDT", 100.0)}
+    exchange.get_ohlcv.return_value = flat_candles
+    await engine.run_tick(now=6000.0)
+
+    notifications.clear()
+    # Oversold sharp drop -> triggers BB Bounce bullish (rsi < 35, close <= bb_lower)
+    dip_candles = list(flat_candles[:-5]) + [
+        [56 * 3600000.0, 99.0, 99.0, 96.0, 96.0, 10.0],
+        [57 * 3600000.0, 96.0, 96.0, 92.0, 92.0, 10.0],
+        [58 * 3600000.0, 92.0, 92.0, 88.0, 88.0, 10.0],
+        [59 * 3600000.0, 88.0, 88.0, 82.0, 82.0, 10.0],
+        [60 * 3600000.0, 82.0, 82.0, 75.0, 75.0, 10.0],
+    ]
+    exchange.get_ohlcv.return_value = dip_candles
+    await engine.run_tick(now=6100.0)
+    assert any("Bollinger Bounce Signal" in n[1] for n in notifications)
+
+    # High-volume ramp above 20-bar high -> triggers Breakout & MACD Trend bullish
+    notifications.clear()
+    ramp_candles = [[i * 3600000.0, 95.0, 101.0, 94.0, 96.0 + i * 0.1, 10.0] for i in range(59)]
+    ramp_candles.append([60 * 3600000.0, 102.0, 115.0, 101.0, 114.0, 35.0])
+    exchange.get_ohlcv.return_value = ramp_candles
+    await engine.run_tick(now=6200.0)
+    assert any("Volume Breakout Signal" in n[1] for n in notifications)
+    assert any("MACD Trend Signal" in n[1] for n in notifications)
+    assert len(storage.list_strategies(1, enabled_only=True)) == 3
+    del bb_strat, brk_strat, macd_strat
+    storage.close()
