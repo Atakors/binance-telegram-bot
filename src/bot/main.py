@@ -26,6 +26,7 @@ from bot.exchange import BinanceService, ExchangeError
 from bot.handlers import BotHandlers
 from bot.indicators import analyze_ohlcv
 from bot.pending_orders import PendingOrderStore
+from bot.state_sync import CloudStateSync, restore_db_from_cloud
 from bot.storage import BotStorage
 
 logger = logging.getLogger(__name__)
@@ -115,6 +116,7 @@ def build_application(settings: Settings) -> Application:
     ai_analyzer = CloudflareAiAnalyzer(settings)
     pending_orders = PendingOrderStore(ttl_seconds=60)
     handlers = BotHandlers(settings, exchange, pending_orders, storage, ai_analyzer)
+    state_sync = CloudStateSync(settings, storage)
 
     engine_holder: list[AutomationEngine] = []
     health_server_holder: list[asyncio.AbstractServer] = []
@@ -144,6 +146,7 @@ def build_application(settings: Settings) -> Application:
         )
         engine.start()
         engine_holder.append(engine)
+        state_sync.start()
 
         logger.info(
             "Bot MAX initialized in %s mode (allowed_users=%d, max_order_usdt=%.2f, poll=%ds)",
@@ -160,6 +163,7 @@ def build_application(settings: Settings) -> Application:
         for server in health_server_holder:
             server.close()
             await server.wait_closed()
+        await state_sync.stop_and_flush()
         await ai_analyzer.close()
         await exchange.close()
         storage.close()
@@ -299,6 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    restore_db_from_cloud(settings)
     app = build_application(settings)
     app.run_polling()
     return 0

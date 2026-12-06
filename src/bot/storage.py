@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -936,3 +937,19 @@ class BotStorage:
         )
         self._conn.commit()
         return cur.rowcount
+
+    @property
+    def total_changes(self) -> int:
+        """Total DML row changes recorded on this SQLite connection."""
+        return int(self._conn.total_changes)
+
+    def snapshot_bytes(self) -> bytes:
+        """Return a consistent, self-contained SQLite file snapshot (WAL-safe)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap_path = Path(tmpdir) / "snap.db"
+            dst = sqlite3.connect(str(snap_path))
+            try:
+                self._conn.backup(dst)
+            finally:
+                dst.close()
+            return snap_path.read_bytes()

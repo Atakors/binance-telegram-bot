@@ -483,6 +483,15 @@ async function runModelWithFallback(env, primaryModel, messages, requireJson = t
   throw primaryErr;
 }
 
+function resolveStateKey(url) {
+  const allowedModes = new Set(["testnet", "demo", "live"]);
+  const raw = String(url.searchParams.get("mode") || "testnet")
+    .trim()
+    .toLowerCase();
+  const mode = allowedModes.has(raw) ? raw : "testnet";
+  return { mode, key: `bot_db:${mode}` };
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -496,6 +505,7 @@ export default {
         fallback_model: FALLBACK_MODEL,
         expert_advisor: true,
         chat: true,
+        state_sync: Boolean(env.STATE_KV),
         auth_required: Boolean(env.ANALYZER_API_KEY),
       });
     }
@@ -678,6 +688,82 @@ export default {
           502
         );
       }
+    }
+
+    if (request.method === "GET" && url.pathname === "/state") {
+      const authorized = await verifyBearer(request, env.ANALYZER_API_KEY);
+      if (!authorized) {
+        return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+      }
+      if (!env.STATE_KV) {
+        return jsonResponse(
+          { ok: false, error: "STATE_KV binding not configured" },
+          500
+        );
+      }
+      const { mode, key } = resolveStateKey(url);
+      const raw = await env.STATE_KV.get(key, "text");
+      if (!raw) {
+        return jsonResponse({ ok: true, exists: false, mode });
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        return jsonResponse({ ok: true, exists: true, mode, ...parsed });
+      } catch {
+        return jsonResponse(
+          { ok: false, error: "Stored state payload is corrupted" },
+          500
+        );
+      }
+    }
+
+    if (request.method === "PUT" && url.pathname === "/state") {
+      const authorized = await verifyBearer(request, env.ANALYZER_API_KEY);
+      if (!authorized) {
+        return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+      }
+      if (!env.STATE_KV) {
+        return jsonResponse(
+          { ok: false, error: "STATE_KV binding not configured" },
+          500
+        );
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      const dataB64 = typeof body?.data_b64 === "string" ? body.data_b64 : "";
+      const sizeBytes = Number(body?.size_bytes);
+      const sha256 = String(body?.sha256 || "");
+      const format = String(body?.format || "sqlite3+gzip+b64");
+      if (
+        !dataB64 ||
+        !Number.isFinite(sizeBytes) ||
+        sizeBytes <= 0 ||
+        sizeBytes > 15_000_000
+      ) {
+        return jsonResponse(
+          { ok: false, error: "Invalid state snapshot payload" },
+          400
+        );
+      }
+      const { mode, key } = resolveStateKey(url);
+      const stored = {
+        format,
+        data_b64: dataB64,
+        sha256,
+        size_bytes: sizeBytes,
+        updated_at: Date.now(),
+      };
+      await env.STATE_KV.put(key, JSON.stringify(stored));
+      return jsonResponse({
+        ok: true,
+        mode,
+        size_bytes: sizeBytes,
+        sha256,
+      });
     }
 
     return jsonResponse({ ok: false, error: "Not found" }, 404);

@@ -13,6 +13,7 @@ An async, SQLite-backed Telegram trading & automation suite for **Binance Spot T
   - **Recurring DCA** (`/dca`): Fixed-USDT auto-buys on intervals (`15m`, `1h`, `4h`, `1d`, `1w`) with average entry tracking.
   - **EMA/RSI Crossover & Grid Bots** (`/strat`): Notify-only or auto-executing strategies persisted in SQLite.
 - **Portfolio PnL & Daily Digest**: Weighted-average realized & unrealized PnL (`/pnl`) and scheduled UTC daily summaries (`/digest`).
+- **Free Cloud State Persistence**: Automatically backs up and restores `data/bot.db` via Cloudflare KV (`/state` on your Worker) so strategies, SL/TP rules, alerts, DCA plans, chat memory, and trade history survive Render redeploys.
 - **Safety First**: Testnet default (`BINANCE_MODE=testnet`), Telegram user whitelist (`ALLOWED_USER_IDS`), per-order cap (`MAX_ORDER_USDT`), inline confirmation buttons on manual trades & `/cancelall`, and an emergency `/pause` kill switch.
 
 ## Quickstart
