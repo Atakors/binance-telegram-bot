@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Literal
+from urllib.parse import urlencode
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -34,6 +35,8 @@ class Settings(BaseSettings):
     cf_analyzer_url: str = Field(default="", alias="CF_ANALYZER_URL")
     cf_analyzer_token: str = Field(default="", alias="CF_ANALYZER_TOKEN")
     cf_analyzer_timeout: float = Field(default=30.0, gt=0, alias="CF_ANALYZER_TIMEOUT")
+    chart_app_url: str = Field(default="", alias="CHART_APP_URL")
+    render_external_url: str = Field(default="", alias="RENDER_EXTERNAL_URL")
 
     @property
     def allowed_user_ids(self) -> frozenset[int]:
@@ -73,3 +76,41 @@ class Settings(BaseSettings):
     def has_ai_analyzer(self) -> bool:
         """Return True when a Cloudflare AI market analyzer Worker URL is configured."""
         return bool(self.cf_analyzer_url.strip())
+
+    def chart_url(
+        self,
+        symbol: str = "BTC/USDT",
+        timeframe: str = "15m",
+        watchlist: list[str] | None = None,
+    ) -> str | None:
+        """Return the HTTPS Telegram Mini App live chart URL, or None if unavailable."""
+        custom = self.chart_app_url.strip()
+        render = self.render_external_url.strip()
+        if custom:
+            base = custom.rstrip("/")
+            if "/chart" not in base:
+                base = f"{base}/chart"
+        elif render:
+            base = f"{render.rstrip('/')}/chart"
+        else:
+            return None
+
+        if not base.startswith("https://"):
+            return None
+
+        compact_symbol = symbol.replace("/", "").upper() or "BTCUSDT"
+        tf = timeframe.strip().lower() or "15m"
+        params: dict[str, str] = {"symbol": compact_symbol, "tf": tf}
+        if watchlist is not None:
+            compact_coins: list[str] = []
+            for item in watchlist[:8]:
+                code = item.replace("/", "").upper()
+                if code and code not in compact_coins:
+                    compact_coins.append(code)
+            if compact_symbol not in compact_coins:
+                compact_coins.insert(0, compact_symbol)
+            if compact_coins:
+                params["coins"] = ",".join(compact_coins)
+
+        sep = "&" if "?" in base else "?"
+        return f"{base}{sep}{urlencode(params)}"

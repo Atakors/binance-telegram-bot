@@ -17,6 +17,7 @@ from telegram import (
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
     Update,
+    WebAppInfo,
 )
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, RetryAfter
@@ -230,6 +231,8 @@ class BotHandlers:
         self._live_market_tasks: dict[int, asyncio.Task[None]] = {}
         self._live_refresh_interval: float = 5.0
         self._live_refresh_max_seconds: float = 300.0
+        self._dashboard_chart_prefs: dict[int, tuple[str, str]] = {}
+        self._dashboard_chart_tfs: tuple[str, ...] = ("5m", "15m", "1h")
 
     async def _require_auth(self, update: Update) -> bool:
         user = update.effective_user
@@ -293,16 +296,59 @@ class BotHandlers:
         user_id: int,
     ) -> None:
         """Start a 5-second live price auto-refresh loop for a Markets message."""
+        self._start_live_view(
+            bot,
+            chat_id,
+            message_id,
+            user_id,
+            build_fn=lambda live: self._build_markets_submenu(user_id, live_refresh=live),
+            task_prefix="live-markets",
+        )
+
+    def _start_live_dashboard(
+        self,
+        bot: Any,
+        chat_id: int | None,
+        message_id: int | None,
+        user_id: int,
+    ) -> None:
+        """Start a 5-second live mini-chart auto-refresh loop for the Main Menu."""
+        self._start_live_view(
+            bot,
+            chat_id,
+            message_id,
+            user_id,
+            build_fn=lambda live: self._build_dashboard_view(user_id, live_refresh=live),
+            task_prefix="live-dashboard",
+        )
+
+    def _start_live_view(
+        self,
+        bot: Any,
+        chat_id: int | None,
+        message_id: int | None,
+        user_id: int,
+        *,
+        build_fn: Any,
+        task_prefix: str,
+    ) -> None:
+        """Start a mutual-exclusion 5-second auto-refresh loop for a user message."""
         self._stop_live_refresh(user_id)
         if bot is None or chat_id is None or message_id is None:
             return
         self._live_market_tasks[user_id] = asyncio.create_task(
-            self._live_markets_loop(bot, chat_id, message_id, user_id),
-            name=f"live-markets-{user_id}",
+            self._live_refresh_loop(bot, chat_id, message_id, user_id, build_fn, task_prefix),
+            name=f"{task_prefix}-{user_id}",
         )
 
-    async def _live_markets_loop(
-        self, bot: Any, chat_id: int, message_id: int, user_id: int
+    async def _live_refresh_loop(
+        self,
+        bot: Any,
+        chat_id: int,
+        message_id: int,
+        user_id: int,
+        build_fn: Any,
+        label: str,
     ) -> None:
         current_task = asyncio.current_task()
         deadline = time.monotonic() + self._live_refresh_max_seconds
@@ -310,9 +356,7 @@ class BotHandlers:
             while time.monotonic() < deadline:
                 await asyncio.sleep(self._live_refresh_interval)
                 try:
-                    text, markup = await self._build_markets_submenu(
-                        user_id, live_refresh=True
-                    )
+                    text, markup = await build_fn(True)
                     await bot.edit_message_text(
                         chat_id=chat_id,
                         message_id=message_id,
@@ -327,17 +371,15 @@ class BotHandlers:
                         continue
                     break
                 except ExchangeError as exc:
-                    logger.debug("Live markets ticker error for user %s: %s", user_id, exc)
+                    logger.debug("%s ticker error for user %s: %s", label, user_id, exc)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.debug("Live markets edit error for user %s: %s", user_id, exc)
+                    logger.debug("%s edit error for user %s: %s", label, user_id, exc)
 
             # Timeout reached cleanly: switch footer badge & button to paused state
             with contextlib.suppress(Exception):
-                text, markup = await self._build_markets_submenu(
-                    user_id, live_refresh=False
-                )
+                text, markup = await build_fn(False)
                 await bot.edit_message_text(
                     chat_id=chat_id,
                     message_id=message_id,
@@ -754,18 +796,45 @@ class BotHandlers:
     # Interactive /menu Dashboard
     # ------------------------------------------------------------------
     async def menu(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Handle /menu interactive dashboard."""
-        del context
+        """Handle /menu interactive dashboard with live mini-chart."""
         if not await self._require_auth(update):
             return
         user = update.effective_user
         if user is None:
             return
-        text, markup = await self._build_dashboard_view(user.id)
-        await self._reply(update, text, reply_markup=markup)
+        self._stop_live_refresh(user.id)
+        text, markup = await self._build_dashboard_view(user.id, live_refresh=True)
+        sent = await self._reply(update, text, reply_markup=markup)
+        self._start_live_dashboard(
+            getattr(context, "bot", None),
+            getattr(sent, "chat_id", None),
+            getattr(sent, "message_id", None),
+            user.id,
+        )
+
+    def _get_dashboard_chart_pref(
+        self, user_id: int, watchlist: list[str]
+    ) -> tuple[str, str]:
+        """Return the user's selected Main Menu (symbol, timeframe) for the live mini-chart."""
+        btc_pair = f"BTC/{self._settings.default_quote}"
+        if btc_pair in watchlist:
+            default_sym = btc_pair
+        elif watchlist:
+            default_sym = watchlist[0]
+        else:
+            default_sym = btc_pair
+        saved = self._dashboard_chart_prefs.get(user_id)
+        if saved is None:
+            return default_sym, "15m"
+        sym, tf = saved
+        if not sym:
+            sym = default_sym
+        if tf not in self._dashboard_chart_tfs:
+            tf = "15m"
+        return sym, tf
 
     async def _build_dashboard_view(
-        self, user_id: int
+        self, user_id: int, live_refresh: bool = False
     ) -> tuple[str, InlineKeyboardMarkup]:
         watchlist = self._storage.get_watchlist(user_id)
         tickers = await self._exchange.get_tickers_batch(watchlist)
@@ -778,6 +847,19 @@ class BotHandlers:
             self._storage.list_strategies(user_id, enabled_only=True)
         )
 
+        chart_symbol, chart_tf = self._get_dashboard_chart_pref(user_id, watchlist)
+        chart_candles: list[list[float]] = []
+        if chart_symbol:
+            try:
+                raw_candles = await self._exchange.get_ohlcv(
+                    chart_symbol, timeframe=chart_tf, limit=24
+                )
+                if isinstance(raw_candles, list):
+                    chart_candles = raw_candles
+            except Exception:
+                chart_candles = []
+
+        updated_str = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
         text = format_main_menu(
             self._settings.mode_label,
             paused,
@@ -785,30 +867,76 @@ class BotHandlers:
             alerts_cnt,
             rules_cnt,
             bots_cnt,
+            chart_symbol=chart_symbol,
+            chart_timeframe=chart_tf,
+            chart_candles=chart_candles,
+            live_refresh=live_refresh,
+            updated_str=updated_str,
         )
 
         pause_label = "▶️ Resume Auto" if paused else "⏸ Pause Auto"
-        rows = [
-            [
-                InlineKeyboardButton("📊 Markets & Charts", callback_data="sub:markets"),
-                InlineKeyboardButton("💱 Quick Trade", callback_data="sub:trade"),
-            ],
-            [
-                InlineKeyboardButton("🤖 Expert Advisor", callback_data="sub:ea"),
-                InlineKeyboardButton("🛡 Safety & Alerts", callback_data="sub:safety"),
-            ],
-            [
-                InlineKeyboardButton("💼 Portfolio", callback_data="sub:portfolio"),
-                InlineKeyboardButton("⚙️ Bots & Settings", callback_data="sub:settings"),
-            ],
-            [
-                InlineKeyboardButton("💬 AI Chat", callback_data="sub:chat"),
-                InlineKeyboardButton(pause_label, callback_data="menu:pause"),
-            ],
-            [
-                InlineKeyboardButton("🔄 Refresh", callback_data="sub:home"),
-            ],
+        rows: list[list[InlineKeyboardButton]] = []
+
+        web_url = self._settings.chart_url(chart_symbol, chart_tf, watchlist)
+        if web_url:
+            base_coin = chart_symbol.split("/")[0]
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"📈 Live Interactive Chart ({base_coin})",
+                        web_app=WebAppInfo(url=web_url),
+                    )
+                ]
+            )
+
+        if watchlist:
+            coin_row: list[InlineKeyboardButton] = []
+            for sym in watchlist[:4]:
+                base_coin = sym.split("/")[0]
+                compact = sym.replace("/", "")
+                btn_lbl = f"• {base_coin}" if sym == chart_symbol else base_coin
+                coin_row.append(
+                    InlineKeyboardButton(btn_lbl, callback_data=f"homechart:sym:{compact}")
+                )
+            rows.append(coin_row)
+
+        tf_row = [
+            InlineKeyboardButton(
+                f"• {tf}" if tf == chart_tf else tf,
+                callback_data=f"homechart:tf:{tf}",
+            )
+            for tf in self._dashboard_chart_tfs
         ]
+        tf_row.append(
+            InlineKeyboardButton("⏸ Stop Live", callback_data="sub:home_stop")
+            if live_refresh
+            else InlineKeyboardButton("▶️ Live 5s", callback_data="sub:home")
+        )
+        rows.append(tf_row)
+
+        rows.extend(
+            [
+                [
+                    InlineKeyboardButton("📊 Markets & Charts", callback_data="sub:markets"),
+                    InlineKeyboardButton("💱 Quick Trade", callback_data="sub:trade"),
+                ],
+                [
+                    InlineKeyboardButton("🤖 Expert Advisor", callback_data="sub:ea"),
+                    InlineKeyboardButton("🛡 Safety & Alerts", callback_data="sub:safety"),
+                ],
+                [
+                    InlineKeyboardButton("💼 Portfolio", callback_data="sub:portfolio"),
+                    InlineKeyboardButton("⚙️ Bots & Settings", callback_data="sub:settings"),
+                ],
+                [
+                    InlineKeyboardButton("💬 AI Chat", callback_data="sub:chat"),
+                    InlineKeyboardButton(pause_label, callback_data="menu:pause"),
+                ],
+                [
+                    InlineKeyboardButton("🔄 Refresh", callback_data="sub:home"),
+                ],
+            ]
+        )
         return text, InlineKeyboardMarkup(rows)
 
     def _coin_grid_rows(
@@ -1639,8 +1767,14 @@ class BotHandlers:
             await self._reply(update, text, reply_markup=markup)
             return
         if label == "🎛 Main Menu":
-            text, markup = await self._build_dashboard_view(user.id)
-            await self._reply(update, text, reply_markup=markup)
+            text, markup = await self._build_dashboard_view(user.id, live_refresh=True)
+            sent = await self._reply(update, text, reply_markup=markup)
+            self._start_live_dashboard(
+                getattr(context, "bot", None),
+                getattr(sent, "chat_id", None),
+                getattr(sent, "message_id", None),
+                user.id,
+            )
         elif label == "🤖 Expert Advisor":
             text, markup = self._build_ea_submenu(user.id)
             await self._reply(update, text, reply_markup=markup)
@@ -2654,7 +2788,11 @@ class BotHandlers:
             return
 
         if action == "menu":
-            await self._cb_menu(query, user.id, parts)
+            await self._cb_menu(query, user.id, parts, context=context)
+            return
+
+        if action == "homechart":
+            await self._cb_homechart(query, context, user.id, parts)
             return
 
         if action == "sub":
@@ -2812,15 +2950,24 @@ class BotHandlers:
         except ExchangeError as exc:
             await self._safe_edit(query, f"❌ Cancel-all failed: {esc(exc)}")
 
-    async def _cb_menu(self, query, user_id: int, parts: list[str]) -> None:
+    async def _cb_menu(
+        self, query, user_id: int, parts: list[str], context: Any = None
+    ) -> None:
         view = parts[1] if len(parts) > 1 else "home"
         back_btn = InlineKeyboardMarkup(
             [[InlineKeyboardButton("⬅️ Back to Menu", callback_data="menu:home")]]
         )
 
         if view in ("home", "refresh"):
-            text, markup = await self._build_dashboard_view(user_id)
+            text, markup = await self._build_dashboard_view(user_id, live_refresh=True)
             await self._safe_edit(query, text, reply_markup=markup)
+            msg = getattr(query, "message", None)
+            self._start_live_dashboard(
+                getattr(context, "bot", None),
+                getattr(msg, "chat_id", None),
+                getattr(msg, "message_id", None),
+                user_id,
+            )
             return
 
         if view == "pause":
@@ -2828,8 +2975,15 @@ class BotHandlers:
                 default_paused=not self._settings.auto_trade_enabled
             )
             self._storage.set_trading_paused(not paused)
-            text, markup = await self._build_dashboard_view(user_id)
+            text, markup = await self._build_dashboard_view(user_id, live_refresh=True)
             await self._safe_edit(query, text, reply_markup=markup)
+            msg = getattr(query, "message", None)
+            self._start_live_dashboard(
+                getattr(context, "bot", None),
+                getattr(msg, "chat_id", None),
+                getattr(msg, "message_id", None),
+                user_id,
+            )
             return
 
         if view == "bal":
@@ -3066,6 +3220,53 @@ class BotHandlers:
         except (ExchangeError, AiAnalyzerError, ValueError) as exc:
             await self._safe_edit(query, f"❌ {esc(exc)}")
 
+    async def _cb_homechart(
+        self,
+        query,
+        context: ContextTypes.DEFAULT_TYPE,
+        user_id: int,
+        parts: list[str],
+    ) -> None:
+        watchlist = self._storage.get_watchlist(user_id)
+        current_sym, current_tf = self._get_dashboard_chart_pref(user_id, watchlist)
+        sub_action = parts[1] if len(parts) > 1 else ""
+        value = parts[2] if len(parts) > 2 else ""
+
+        if sub_action == "sym" and value:
+            compact = value.replace("/", "").upper()
+            resolved: str | None = None
+            try:
+                candidate = self._exchange.normalize_symbol(compact)
+                if isinstance(candidate, str) and "/" in candidate:
+                    resolved = candidate
+            except Exception:
+                resolved = None
+            if resolved is None:
+                for w in watchlist:
+                    if w.replace("/", "").upper() == compact:
+                        resolved = w
+                        break
+            if resolved is None:
+                quote = self._settings.default_quote.upper()
+                if compact.endswith(quote) and len(compact) > len(quote):
+                    resolved = f"{compact[:-len(quote)]}/{quote}"
+                else:
+                    resolved = f"{compact}/{quote}"
+            current_sym = resolved
+        elif sub_action == "tf" and value in self._dashboard_chart_tfs:
+            current_tf = value
+
+        self._dashboard_chart_prefs[user_id] = (current_sym, current_tf)
+        text, markup = await self._build_dashboard_view(user_id, live_refresh=True)
+        await self._safe_edit(query, text, reply_markup=markup)
+        msg = getattr(query, "message", None)
+        self._start_live_dashboard(
+            getattr(context, "bot", None),
+            getattr(msg, "chat_id", None),
+            getattr(msg, "message_id", None),
+            user_id,
+        )
+
     async def _cb_sub(
         self,
         query,
@@ -3079,7 +3280,18 @@ class BotHandlers:
         )
 
         if view == "home":
-            text, markup = await self._build_dashboard_view(user_id)
+            text, markup = await self._build_dashboard_view(user_id, live_refresh=True)
+            await self._safe_edit(query, text, reply_markup=markup)
+            msg = getattr(query, "message", None)
+            self._start_live_dashboard(
+                getattr(context, "bot", None),
+                getattr(msg, "chat_id", None),
+                getattr(msg, "message_id", None),
+                user_id,
+            )
+            return
+        if view == "home_stop":
+            text, markup = await self._build_dashboard_view(user_id, live_refresh=False)
             await self._safe_edit(query, text, reply_markup=markup)
             return
         if view == "chat":

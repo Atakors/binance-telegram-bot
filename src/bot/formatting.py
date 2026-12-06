@@ -495,6 +495,68 @@ def format_coin_card(
     )
 
 
+def render_mini_chart(
+    candles: list[list[float]],
+    width: int = 20,
+    height: int = 4,
+    current_price: float | None = None,
+) -> str:
+    """Render a compact monospace Unicode area mini-chart suitable for Telegram HTML."""
+    closes: list[float] = []
+    for candle in candles[-width:]:
+        if len(candle) >= 5:
+            try:
+                val = float(candle[4])
+            except (TypeError, ValueError):
+                continue
+            if val > 0:
+                closes.append(val)
+
+    if len(closes) < 2:
+        return ""
+
+    if current_price is not None and current_price > 0:
+        last_close = closes[-1]
+        if last_close > 0 and abs(current_price - last_close) / last_close <= 0.25:
+            closes[-1] = float(current_price)
+
+    lo = min(closes)
+    hi = max(closes)
+    total_units = height * 2
+
+    if hi <= lo:
+        levels = [height for _ in closes]
+        mid = lo
+    else:
+        levels = [
+            max(1, min(total_units, round((v - lo) / (hi - lo) * (total_units - 1)) + 1))
+            for v in closes
+        ]
+        mid = (hi + lo) / 2.0
+
+    raw_labels = {
+        0: fmt_num(hi),
+        height // 2: fmt_num(mid),
+        height - 1: fmt_num(lo),
+    }
+    label_width = max(len(lbl) for lbl in raw_labels.values())
+
+    rows: list[str] = []
+    for row_idx in range(height):
+        bottom_unit = (height - 1 - row_idx) * 2
+        chars: list[str] = []
+        for level in levels:
+            if level >= bottom_unit + 2:
+                chars.append("█")
+            elif level == bottom_unit + 1:
+                chars.append("▄")
+            else:
+                chars.append(" ")
+        lbl = raw_labels.get(row_idx, "").rjust(label_width)
+        rows.append(f"{lbl} ┤{''.join(chars)}")
+    return "\n".join(rows)
+
+
 def format_main_menu(
     mode_label: str,
     paused: bool,
@@ -502,17 +564,50 @@ def format_main_menu(
     active_alerts: int,
     active_rules: int,
     active_bots: int,
+    *,
+    chart_symbol: str | None = None,
+    chart_timeframe: str = "15m",
+    chart_candles: list[list[float]] | None = None,
+    live_refresh: bool = False,
+    updated_str: str | None = None,
 ) -> str:
-    """Format the graphical Main Menu home screen."""
+    """Format the graphical Main Menu home screen with an optional live mini-chart."""
     engine_state = "⏸ PAUSED" if paused else "🟢 RUNNING"
+    live_badge = "  🔴 <b>LIVE (5s)</b>" if live_refresh else ""
     lines = [
-        f"🎛 <b>Trading Dashboard</b> [{esc(mode_label)}]",
+        f"🎛 <b>Trading Dashboard</b> [{esc(mode_label)}]{live_badge}",
         "━━━━━━━━━━━━━━━",
         f"Auto-Trading: <b>{engine_state}</b>",
         f"🔔 Alerts: <b>{active_alerts}</b>  •  🛡 SL/TP: <b>{active_rules}</b>  •  🤖 Bots: <b>{active_bots}</b>",
-        "",
-        "<b>Watchlist Snapshot:</b>",
     ]
+
+    if chart_symbol and chart_candles:
+        chart_ticker = tickers.get(chart_symbol)
+        current_price = chart_ticker.last if chart_ticker is not None else None
+        mini_chart = render_mini_chart(chart_candles, current_price=current_price)
+        if mini_chart:
+            lines.append("")
+            lines.append(
+                f"📈 <b>Live Chart — {esc(chart_symbol)} ({esc(chart_timeframe)})</b>"
+            )
+            if chart_ticker is not None:
+                pct_str = (
+                    f"{chart_ticker.percentage:+.2f}%"
+                    if chart_ticker.percentage is not None
+                    else "—"
+                )
+                open_str = (
+                    f"${fmt_num(chart_ticker.open_price)}"
+                    if chart_ticker.open_price is not None
+                    else "—"
+                )
+                actual_str = f"${fmt_num(chart_ticker.last)}"
+                lines.append(
+                    f"Open: <code>{esc(open_str)}</code>  →  Actual: <code>{esc(actual_str)}</code> ({esc(pct_str)})"
+                )
+            lines.append(f"<pre>{esc(mini_chart)}</pre>")
+
+    lines.extend(["", "<b>Watchlist Snapshot:</b>"])
     if not tickers:
         lines.append("  <i>No watchlist prices available.</i>")
     else:
@@ -522,7 +617,8 @@ def format_main_menu(
             lines.append(
                 f"  {icon} <b>{esc(sym)}</b>  <code>${esc(fmt_num(t.last))}</code>  ({esc(pct)})"
             )
-    lines.append("\n<i>Choose a sub-menu below:</i>")
+    footer_ts = f"Updated {esc(updated_str)} • " if updated_str else ""
+    lines.append(f"\n<i>{footer_ts}Choose a sub-menu below:</i>")
     return "\n".join(lines)
 
 

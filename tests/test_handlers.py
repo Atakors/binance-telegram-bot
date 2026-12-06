@@ -1162,3 +1162,118 @@ async def test_markets_live_auto_refresh_and_open_actual_prices() -> None:
 
     await handlers.shutdown()
     storage.close()
+
+
+async def test_main_menu_live_mini_chart_and_mini_app_button() -> None:
+    import asyncio
+
+    storage = BotStorage(":memory:")
+    exchange = AsyncMock(spec=BinanceService)
+    exchange.normalize_symbol.side_effect = lambda s: (
+        "ETH/USDT" if "ETH" in s.upper() else "BTC/USDT"
+    )
+
+    candles_btc_1 = [[i * 60000, 44000.0 + i * 50, 44100.0 + i * 50, 43900.0 + i * 50, 44050.0 + i * 50, 10.0] for i in range(20)]
+    candles_eth = [[i * 60000, 2400.0 + i * 5, 2420.0 + i * 5, 2390.0 + i * 5, 2410.0 + i * 5, 50.0] for i in range(20)]
+
+    def _ohlcv_side_effect(sym: str, timeframe: str = "15m", limit: int = 24):
+        del timeframe, limit
+        return candles_eth if "ETH" in sym else candles_btc_1
+
+    exchange.get_ohlcv.side_effect = _ohlcv_side_effect
+
+    btc_ticks = [
+        TickerInfo("BTC/USDT", 45500.0, 45495.0, 45505.0, 3.4, 46000.0, 43500.0, 900000.0, open_price=44000.0),
+        TickerInfo("BTC/USDT", 45650.0, 45645.0, 45655.0, 3.75, 46000.0, 43500.0, 910000.0, open_price=44000.0),
+        TickerInfo("BTC/USDT", 45880.0, 45875.0, 45885.0, 4.27, 46000.0, 43500.0, 920000.0, open_price=44000.0),
+    ]
+    eth_tick = TickerInfo("ETH/USDT", 2520.0, 2519.0, 2521.0, 4.1, 2550.0, 2400.0, 300000.0, open_price=2420.0)
+    tick_idx = {"n": 0}
+
+    def _batch_side_effect(syms: list[str]) -> dict[str, TickerInfo]:
+        del syms
+        idx = min(tick_idx["n"], len(btc_ticks) - 1)
+        tick_idx["n"] += 1
+        return {"BTC/USDT": btc_ticks[idx], "ETH/USDT": eth_tick}
+
+    exchange.get_tickers_batch.side_effect = _batch_side_effect
+
+    # 1. Verify no WebApp button when URL is missing or non-HTTPS
+    settings_no_https = Settings(
+        _env_file=None,
+        ALLOWED_USER_IDS="100",
+        RENDER_EXTERNAL_URL="http://localhost:10000",
+    )
+    h_plain = BotHandlers(settings_no_https, exchange, PendingOrderStore(), storage)
+    _, plain_markup = await h_plain._build_dashboard_view(100, live_refresh=False)
+    flat_plain = [btn for row in plain_markup.inline_keyboard for btn in row]
+    assert all(getattr(btn, "web_app", None) is None for btn in flat_plain)
+
+    tick_idx["n"] = 0
+
+    # 2. Verify HTTPS RENDER_EXTERNAL_URL adds the Telegram Mini App chart button + live loop
+    settings = Settings(
+        _env_file=None,
+        ALLOWED_USER_IDS="100",
+        BINANCE_API_KEY="k",
+        BINANCE_API_SECRET="s",
+        RENDER_EXTERNAL_URL="https://my-bot.onrender.com",
+    )
+    handlers = BotHandlers(settings, exchange, PendingOrderStore(), storage)
+    handlers._live_refresh_interval = 0.02
+    handlers._live_refresh_max_seconds = 1.0
+
+    bot = SimpleNamespace(edit_message_text=AsyncMock())
+    u_menu, r_menu = _make_message_update(100)
+    r_menu.return_value = SimpleNamespace(chat_id=100, message_id=777)
+    await handlers.menu(u_menu, SimpleNamespace(args=[], bot=bot))
+
+    init_text = r_menu.call_args.args[0]
+    init_markup = r_menu.call_args.kwargs["reply_markup"]
+    assert "LIVE (5s)" in init_text
+    assert "Live Chart" in init_text
+    assert "<pre>" in init_text and "┤" in init_text
+    assert "Open:" in init_text and "$44,000" in init_text
+    assert "Actual:" in init_text and "$45,500" in init_text
+    web_btn = init_markup.inline_keyboard[0][0]
+    assert web_btn.web_app is not None
+    assert "https://my-bot.onrender.com/chart?" in web_btn.web_app.url
+    assert "symbol=BTCUSDT" in web_btn.web_app.url
+
+    # Live loop updates the Main Menu message every interval
+    await asyncio.sleep(0.08)
+    assert bot.edit_message_text.await_count >= 2
+    assert "$45,880" in bot.edit_message_text.call_args.kwargs["text"]
+
+    # 3. Switch coin to ETH and timeframe to 1h -> updates text + WebApp URL
+    cb_sym, q_sym = _make_callback_update(100, "homechart:sym:ETHUSDT")
+    q_sym.message = SimpleNamespace(chat_id=100, message_id=777)
+    await handlers.on_callback(cb_sym, SimpleNamespace(bot=bot))
+    assert "ETH/USDT" in q_sym.edit_message_text.call_args.args[0]
+
+    cb_tf, q_tf = _make_callback_update(100, "homechart:tf:1h")
+    q_tf.message = SimpleNamespace(chat_id=100, message_id=777)
+    await handlers.on_callback(cb_tf, SimpleNamespace(bot=bot))
+    tf_text = q_tf.edit_message_text.call_args.args[0]
+    tf_markup = q_tf.edit_message_text.call_args.kwargs["reply_markup"]
+    assert "ETH/USDT (1h)" in tf_text
+    tf_web_url = tf_markup.inline_keyboard[0][0].web_app.url
+    assert "symbol=ETHUSDT" in tf_web_url and "tf=1h" in tf_web_url
+
+    # 4. Stop Live cancels background loop cleanly and switches button back to Live 5s
+    cb_stop, q_stop = _make_callback_update(100, "sub:home_stop")
+    await handlers.on_callback(cb_stop, SimpleNamespace(bot=bot))
+    count_after_stop = bot.edit_message_text.await_count
+    stop_text = q_stop.edit_message_text.call_args.args[0]
+    stop_markup = q_stop.edit_message_text.call_args.kwargs["reply_markup"]
+    assert "LIVE (5s)" not in stop_text
+    assert any(
+        "Live 5s" in btn.text
+        for row in stop_markup.inline_keyboard
+        for btn in row
+    )
+    await asyncio.sleep(0.05)
+    assert bot.edit_message_text.await_count == count_after_stop
+
+    await handlers.shutdown()
+    storage.close()

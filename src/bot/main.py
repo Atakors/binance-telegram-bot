@@ -8,6 +8,9 @@ import json
 import logging
 import os
 import sys
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
 
 from telegram import BotCommand
 from telegram.constants import ParseMode
@@ -28,6 +31,13 @@ from bot.indicators import analyze_ohlcv
 from bot.pending_orders import PendingOrderStore
 from bot.state_sync import CloudStateSync, restore_db_from_cloud
 from bot.storage import BotStorage
+from bot.web_chart import (
+    CHART_TIMEFRAMES,
+    fetch_public_chart_payload,
+    render_live_chart_html,
+    sanitize_chart_symbol,
+    sanitize_chart_timeframe,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,37 +78,130 @@ def _configure_logging(level_name: str) -> None:
     )
 
 
+async def _read_http_target(reader: asyncio.StreamReader) -> str:
+    """Read the HTTP request headers and return the requested path+query target."""
+    chunks: list[bytes] = []
+    total = 0
+    while total < 8192:
+        try:
+            chunk = await asyncio.wait_for(reader.read(1024), timeout=2.0)
+        except asyncio.TimeoutError:
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if b"\r\n\r\n" in b"".join(chunks):
+            break
+    raw = b"".join(chunks).decode("latin-1", errors="ignore")
+    first_line = raw.splitlines()[0] if raw else ""
+    parts = first_line.split()
+    if len(parts) >= 2:
+        return parts[1]
+    return "/health"
+
+
+def _build_http_response(
+    status: str,
+    content_type: str,
+    body: bytes,
+    extra_headers: str = "",
+) -> bytes:
+    """Build an HTTP/1.1 response frame."""
+    return (
+        f"HTTP/1.1 {status}\r\n"
+        f"Content-Type: {content_type}\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"{extra_headers}"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii") + body
+
+
 async def start_health_server(
     port: int, settings: Settings, host: str = "0.0.0.0"
 ) -> asyncio.AbstractServer:
-    """Start a lightweight HTTP /health endpoint for Render Web Services."""
+    """Start lightweight HTTP /health, Mini App /chart, and /api/chart endpoints."""
 
     async def _handle_client(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         try:
-            try:
-                await asyncio.wait_for(reader.read(1024), timeout=5.0)
-            except asyncio.TimeoutError:
-                pass
-            payload = json.dumps(
-                {
-                    "ok": True,
-                    "service": "binance-telegram-bot",
-                    "mode": settings.binance_mode,
-                }
-            ).encode("utf-8")
-            response = (
-                b"HTTP/1.1 200 OK\r\n"
-                b"Content-Type: application/json\r\n"
-                + f"Content-Length: {len(payload)}\r\n".encode("ascii")
-                + b"Connection: close\r\n\r\n"
-                + payload
-            )
+            target = await _read_http_target(reader)
+            parsed = urlsplit(target)
+            path = parsed.path or "/health"
+            qs = parse_qs(parsed.query)
+
+            if path in ("/", "/health"):
+                payload = json.dumps(
+                    {
+                        "ok": True,
+                        "service": "binance-telegram-bot",
+                        "mode": settings.binance_mode,
+                    }
+                ).encode("utf-8")
+                response = _build_http_response(
+                    "200 OK", "application/json", payload
+                )
+            elif path == "/chart":
+                raw_sym = (qs.get("symbol") or ["BTCUSDT"])[0]
+                raw_tf = (qs.get("tf") or ["15m"])[0]
+                raw_coins = (qs.get("coins") or [""])[0]
+                coins = [c for c in raw_coins.split(",") if c.strip()] if raw_coins else None
+                html_text = render_live_chart_html(
+                    default_symbol=sanitize_chart_symbol(raw_sym),
+                    default_tf=sanitize_chart_timeframe(raw_tf),
+                    coins=coins,
+                    mode_label=settings.mode_label,
+                )
+                response = _build_http_response(
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    html_text.encode("utf-8"),
+                    extra_headers="Cache-Control: no-store\r\n",
+                )
+            elif path == "/api/chart":
+                raw_sym = (qs.get("symbol") or ["BTCUSDT"])[0]
+                raw_tf = (qs.get("interval") or qs.get("tf") or ["15m"])[0]
+                raw_limit = (qs.get("limit") or ["120"])[0]
+                try:
+                    norm_sym = sanitize_chart_symbol(raw_sym, default="")
+                    if not norm_sym:
+                        raise ValueError(f"Invalid chart symbol: {raw_sym!r}")
+                    norm_tf = sanitize_chart_timeframe(raw_tf, default="")
+                    if norm_tf not in CHART_TIMEFRAMES:
+                        raise ValueError(f"Unsupported chart timeframe: {raw_tf!r}")
+                    limit_val = int(raw_limit)
+                    chart_data = await fetch_public_chart_payload(
+                        norm_sym, interval=norm_tf, limit=limit_val
+                    )
+                except ValueError as exc:
+                    err_body = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+                    response = _build_http_response(
+                        "400 Bad Request", "application/json", err_body
+                    )
+                except (httpx.HTTPError, Exception) as exc:
+                    err_body = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+                    response = _build_http_response(
+                        "502 Bad Gateway", "application/json", err_body
+                    )
+                else:
+                    body = json.dumps(chart_data).encode("utf-8")
+                    response = _build_http_response(
+                        "200 OK",
+                        "application/json",
+                        body,
+                        extra_headers="Cache-Control: no-store\r\n",
+                    )
+            else:
+                err_body = json.dumps({"ok": False, "error": "not found"}).encode("utf-8")
+                response = _build_http_response(
+                    "404 Not Found", "application/json", err_body
+                )
+
             writer.write(response)
             await writer.drain()
         except Exception:
-            logger.debug("Healthcheck connection error", exc_info=True)
+            logger.debug("HTTP server connection error", exc_info=True)
         finally:
             writer.close()
             try:
