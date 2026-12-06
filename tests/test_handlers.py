@@ -623,3 +623,136 @@ async def test_ai_chat_mode_and_one_off_flow() -> None:
     assert storage.is_chat_mode(100) is False
     assert "paused" in q_off.edit_message_text.call_args.args[0]
     storage.close()
+
+
+async def test_ai_chat_add_strategy_preview_and_confirm() -> None:
+    settings = Settings(
+        _env_file=None,
+        ALLOWED_USER_IDS="100",
+        BINANCE_API_KEY="k",
+        BINANCE_API_SECRET="s",
+        MAX_ORDER_USDT=500.0,
+        CF_ANALYZER_URL="https://example.workers.dev",
+    )
+    storage = BotStorage(":memory:")
+    exchange = AsyncMock(spec=BinanceService)
+
+    def _norm(raw: str) -> str:
+        cleaned = raw.upper().replace("/", "")
+        if cleaned in ("BTC", "BTCUSDT"):
+            return "BTC/USDT"
+        if cleaned in ("SOL", "SOLUSDT"):
+            return "SOL/USDT"
+        raise ExchangeError(f"Unsupported pair: {raw}")
+
+    exchange.normalize_symbol.side_effect = _norm
+    btc_ticker = TickerInfo(
+        symbol="BTC/USDT",
+        last=50000.0,
+        bid=49995.0,
+        ask=50005.0,
+        percentage=2.0,
+        high=51000.0,
+        low=48000.0,
+        quote_volume=500000.0,
+    )
+    exchange.get_tickers_batch.return_value = {"BTC/USDT": btc_ticker}
+    exchange.get_ticker.return_value = btc_ticker
+    exchange.get_balances.return_value = PortfolioSnapshot(
+        balances=[
+            AssetBalance(
+                asset="USDT",
+                free=250.0,
+                used=0.0,
+                total=250.0,
+                usdt_value=250.0,
+            )
+        ],
+        total_usdt=250.0,
+    )
+    exchange.get_orderbook_summary.return_value = OrderBookSummary(
+        symbol="BTC/USDT",
+        bids=[(49995.0, 2.0)],
+        asks=[(50005.0, 1.5)],
+        spread_abs=10.0,
+        spread_pct=0.02,
+        bid_volume=2.0,
+        ask_volume=1.5,
+    )
+    ohlcv = []
+    p = 100.0
+    for i in range(61):
+        p += 2.0 if i % 2 == 0 else -1.0
+        ohlcv.append([i * 3600000.0, p - 0.5, p + 1.0, p - 1.0, p, 50.0])
+    exchange.get_ohlcv.return_value = ohlcv
+
+    ai_analyzer = AsyncMock(spec=CloudflareAiAnalyzer)
+    ai_analyzer.chat.return_value = ChatReply(
+        model="@cf/google/gemma-4-26b-a4b-it",
+        reply="I set up an EMA+RSI starter strategy on BTC/USDT (notify mode).",
+        suggested_action=SuggestedAction(
+            action_type="add_strat",
+            symbol="BTC/USDT",
+            usdt=50.0,
+            strategy_type="ema_rsi",
+            timeframe="1h",
+            auto_trade=False,
+        ),
+    )
+
+    handlers = BotHandlers(
+        settings, exchange, PendingOrderStore(), storage, ai_analyzer
+    )
+    storage.set_chat_mode(100, True)
+
+    u_msg, r_msg = _make_message_update(100)
+    u_msg.effective_message.text = "can you add a strategy?"
+    await handlers.on_menu_button(u_msg, SimpleNamespace())
+    prev_cb = r_msg.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    assert prev_cb.startswith("chatact:prev:")
+    assert storage.list_strategies(100) == []
+
+    # Tapping preview renders Confirm & Cancel without saving to DB yet
+    cb_prev, q_prev = _make_callback_update(100, prev_cb)
+    await handlers.on_callback(cb_prev, SimpleNamespace())
+    prev_rows = q_prev.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
+    ok_cb = prev_rows[0][0].callback_data
+    assert ok_cb.startswith("chatact:ok:")
+    assert storage.list_strategies(100) == []
+
+    # Tapping Confirm activates the strategy cleanly
+    cb_ok, q_ok = _make_callback_update(100, ok_cb)
+    await handlers.on_callback(cb_ok, SimpleNamespace())
+    strats = storage.list_strategies(100)
+    assert len(strats) == 1
+    assert strats[0].strategy_type == "ema_rsi"
+    assert strats[0].symbol == "BTC/USDT"
+    assert strats[0].timeframe == "1h"
+    assert strats[0].params == {"usdt_amount": 50.0}
+    assert strats[0].auto_trade is False
+    assert "Activated" in q_ok.edit_message_text.call_args.args[0]
+
+    # Test add_dca cancel path leaves storage untouched
+    ai_analyzer.chat.return_value = ChatReply(
+        model="@cf/google/gemma-4-26b-a4b-it",
+        reply="I prepared a daily $30 DCA plan for SOL/USDT.",
+        suggested_action=SuggestedAction(
+            action_type="add_dca",
+            symbol="SOL/USDT",
+            usdt=30.0,
+            interval="1d",
+        ),
+    )
+    u_dca, r_dca = _make_message_update(100)
+    u_dca.effective_message.text = "dca $30 daily into SOL"
+    await handlers.on_menu_button(u_dca, SimpleNamespace())
+    dca_prev_cb = r_dca.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    cb_dp, q_dp = _make_callback_update(100, dca_prev_cb)
+    await handlers.on_callback(cb_dp, SimpleNamespace())
+    dca_no_cb = q_dp.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][1].callback_data
+    assert dca_no_cb.startswith("chatact:no:")
+    cb_no, q_no = _make_callback_update(100, dca_no_cb)
+    await handlers.on_callback(cb_no, SimpleNamespace())
+    assert "Cancelled" in q_no.edit_message_text.call_args.args[0]
+    assert storage.list_dca(100) == []
+    storage.close()

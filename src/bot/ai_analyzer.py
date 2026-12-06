@@ -73,6 +73,15 @@ class SuggestedAction:
     action_type: str
     symbol: str | None = None
     usdt: float | None = None
+    strategy_type: str | None = None
+    timeframe: str | None = None
+    auto_trade: bool | None = None
+    lower: float | None = None
+    upper: float | None = None
+    levels: int | None = None
+    interval: str | None = None
+    direction: str | None = None
+    target: float | None = None
 
 
 @dataclass(frozen=True)
@@ -302,6 +311,31 @@ class CloudflareAiAnalyzer:
                 action_type=str(raw_action["type"]).lower(),
                 symbol=str(raw_action["symbol"]) if raw_action.get("symbol") else None,
                 usdt=_opt_float(raw_action.get("usdt")),
+                strategy_type=(
+                    str(raw_action["strategy_type"]).lower()
+                    if raw_action.get("strategy_type")
+                    else None
+                ),
+                timeframe=(
+                    str(raw_action["timeframe"]).lower()
+                    if raw_action.get("timeframe")
+                    else None
+                ),
+                auto_trade=_opt_bool(raw_action.get("auto_trade")),
+                lower=_opt_float(raw_action.get("lower")),
+                upper=_opt_float(raw_action.get("upper")),
+                levels=_opt_int(raw_action.get("levels")),
+                interval=(
+                    str(raw_action["interval"]).lower()
+                    if raw_action.get("interval")
+                    else None
+                ),
+                direction=(
+                    str(raw_action["direction"]).lower()
+                    if raw_action.get("direction")
+                    else None
+                ),
+                target=_opt_float(raw_action.get("target")),
             )
 
         return ChatReply(
@@ -318,6 +352,21 @@ def _opt_float(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _opt_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _opt_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    return None
 
 
 @dataclass(frozen=True)

@@ -263,3 +263,48 @@ async def test_ai_analyzer_chat_and_format() -> None:
     rendered = format_chat_reply(res)
     assert "AI Chat" in rendered
     assert "&lt;for now&gt;" in rendered
+
+
+async def test_ai_analyzer_chat_add_strategy_action() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "model": "@cf/google/gemma-4-26b-a4b-it",
+                "reply": "I prepared a Grid strategy for BTC/USDT.",
+                "suggested_action": {
+                    "type": "add_strat",
+                    "symbol": "BTC/USDT",
+                    "usdt": 40,
+                    "strategy_type": "grid",
+                    "timeframe": "tick",
+                    "auto_trade": True,
+                    "lower": 58000,
+                    "upper": 66000,
+                    "levels": 5,
+                },
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        CF_ANALYZER_URL="https://example.workers.dev",
+        CF_ANALYZER_TOKEN="chat-secret",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        analyzer = CloudflareAiAnalyzer(settings, client=client)
+        res = await analyzer.chat([{"role": "user", "content": "add a grid strategy"}])
+
+    assert res.suggested_action == SuggestedAction(
+        action_type="add_strat",
+        symbol="BTC/USDT",
+        usdt=40.0,
+        strategy_type="grid",
+        timeframe="tick",
+        auto_trade=True,
+        lower=58000.0,
+        upper=66000.0,
+        levels=5,
+    )

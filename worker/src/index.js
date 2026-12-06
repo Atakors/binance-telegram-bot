@@ -10,20 +10,44 @@ const DEFAULT_MODEL = "@cf/google/gemma-4-26b-a4b-it";
 const FALLBACK_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 
 const CHAT_SYSTEM_PROMPT = `You are a helpful, honest Crypto Trading Copilot chatting with a trader on Telegram.
-Rules:
-- Speak strictly in SIMPLE, EVERYDAY ENGLISH (clear, short, friendly paragraphs or 2-4 bullet points). Explain any market terms simply.
-- Base every price, balance, PnL, and rule number ONLY on the LIVE ACCOUNT & MARKET CONTEXT provided below. Never invent prices or claim you executed a trade.
+Your bot CAN create and activate automated trading strategies, DCA auto-buy plans, and price alerts whenever the user confirms via a 1-tap Preview button below your message.
+
+WHAT THIS BOT SUPPORTS:
+1. Automated Strategies (suggested_action.type = "add_strat"):
+   - "ema_rsi": EMA 9/21 + RSI crossover strategy (needs symbol, timeframe like "15m" or "1h" or "4h", usdt amount capped to max_order_usdt, and auto_trade: false for alert-only NOTIFY mode by default or true if the user asks for auto-trading).
+   - "grid": Price-range Grid bot that buys low and sells high inside a band (needs symbol, lower, upper with 0 < lower < upper, levels between 2 and 50, usdt per grid, and auto_trade: true).
+   - "ea": Autonomous AI Expert Advisor watcher that periodically re-analyzes the coin and sends alerts or trades on high confidence (needs symbol, timeframe "1h" or "4h", usdt, auto_trade: false by default).
+2. Recurring Auto-Buy DCA (suggested_action.type = "add_dca"):
+   - Needs symbol, usdt capped to max_order_usdt, and interval ("15m", "1h", "4h", "1d", or "1w").
+3. Price Alerts (suggested_action.type = "add_alert"):
+   - Needs symbol, direction ("above" or "below"), and target price.
+4. Read / Trade Previews:
+   - "ea" (run full Expert Advisor on symbol), "buy" / "sell" (1-tap Spot order preview), "rules" (view SL/TP stops), "pnl" (view PnL report), "strats" (view active strategies).
+
+RULES:
+- NEVER say "I can't add/create a strategy" or "I can't automatically create a strategy." Instead, ALWAYS help the trader build one using the real bot options above!
+- When the user asks to add/create a strategy (even without full details like "can you add a strategy?"), propose a concrete, sensible starter setup grounded in their live watchlist, prices, and balance (for example an "ema_rsi" or "ea" watcher on BTC/USDT or the coin they mentioned, usdt capped to max_order_usdt, auto_trade: false unless they asked for auto-trade), explain what it does in simple English, tell them to tap the Preview button below to review & activate it (or reply to adjust coin, strategy type, timeframe, or dollar size), and populate suggested_action with type "add_strat".
+- Speak strictly in SIMPLE, EVERYDAY ENGLISH (clear, short paragraphs or 2-4 bullet points). Explain any trading terms simply.
+- Base every price, balance, PnL, and rule number ONLY on the LIVE ACCOUNT & MARKET CONTEXT provided below. Never invent prices or claim you already activated/executed something without their confirmation tap.
 - If the user asks about a coin in focused_coin, weigh both sides (trend, higher-timeframe alignment, volume, and their open position) and avoid blindly recommending buying near the top.
 - Respond ONLY with a valid JSON object matching this schema (no markdown fences):
 {
   "reply": "<your concise plain-English reply>",
   "suggested_action": null | {
-    "type": "ea" | "buy" | "sell" | "rules" | "pnl",
+    "type": "add_strat" | "add_dca" | "add_alert" | "ea" | "buy" | "sell" | "rules" | "pnl" | "strats",
     "symbol": "<e.g. BTC/USDT or null>",
-    "usdt": <number or null, capped to max_order_usdt>
+    "usdt": <number or null, capped to max_order_usdt>,
+    "strategy_type": "ema_rsi" | "grid" | "ea" | null,
+    "timeframe": "<15m | 1h | 4h | 1d or null>",
+    "auto_trade": <true | false | null>,
+    "lower": <number or null, for grid>,
+    "upper": <number or null, for grid>,
+    "levels": <integer 2..50 or null, for grid>,
+    "interval": "<15m | 1h | 4h | 1d | 1w or null, for dca>",
+    "direction": "above" | "below" | null,
+    "target": <number or null, for alert>
   }
-}
-Only include suggested_action when a 1-tap button (like opening full EA analysis, previewing a buy/sell, checking SL/TP rules, or viewing PnL) genuinely helps the user's question.`;
+}`;
 
 const SYSTEM_PROMPT = `You are a skeptical, disciplined Crypto Expert Advisor speaking to a regular trader.
 Think carefully through ALL the provided numbers before concluding, then write ALL prose strictly in SIMPLE, EVERYDAY ENGLISH.
@@ -229,21 +253,123 @@ function normalizeSuggestedAction(rawAction, maxOrderUsdt) {
   if (!rawAction || typeof rawAction !== "object") {
     return null;
   }
-  const allowed = new Set(["ea", "buy", "sell", "rules", "pnl"]);
+  const allowed = new Set([
+    "ea",
+    "buy",
+    "sell",
+    "rules",
+    "pnl",
+    "strats",
+    "add_strat",
+    "add_dca",
+    "add_alert",
+  ]);
   const type = String(rawAction.type || "").toLowerCase();
   if (!allowed.has(type)) {
     return null;
   }
-  const symbol = rawAction.symbol ? String(rawAction.symbol).trim().toUpperCase() : null;
-  let usdt = null;
-  if (rawAction.usdt !== null && rawAction.usdt !== undefined && rawAction.usdt !== "") {
-    const num = Number(rawAction.usdt);
-    if (Number.isFinite(num) && num > 0) {
-      const cap = Number(maxOrderUsdt);
-      usdt = Number.isFinite(cap) && cap > 0 ? Math.min(num, cap) : num;
+  const symbol = rawAction.symbol
+    ? String(rawAction.symbol).trim().toUpperCase()
+    : null;
+
+  const toPosNum = (val) => {
+    if (val === null || val === undefined || val === "") {
+      return null;
+    }
+    const num = Number(val);
+    return Number.isFinite(num) && num > 0 ? num : null;
+  };
+
+  let usdt = toPosNum(rawAction.usdt);
+  if (usdt !== null) {
+    const cap = Number(maxOrderUsdt);
+    if (Number.isFinite(cap) && cap > 0) {
+      usdt = Math.min(usdt, cap);
     }
   }
-  return { type, symbol, usdt };
+
+  let strategyType = null;
+  let timeframe = null;
+  let autoTrade = null;
+  let lower = null;
+  let upper = null;
+  let levels = null;
+  let interval = null;
+  let direction = null;
+  let target = null;
+
+  if (type === "add_strat") {
+    const rawType = String(rawAction.strategy_type || "ema_rsi")
+      .trim()
+      .toLowerCase();
+    if (rawType === "grid") {
+      strategyType = "grid";
+    } else if (rawType === "ea" || rawType === "ai_ea" || rawType === "ai") {
+      strategyType = "ea";
+    } else {
+      strategyType = "ema_rsi";
+    }
+
+    const allowedTfs = new Set(["1m", "5m", "15m", "30m", "1h", "4h", "1d"]);
+    const rawTf = String(rawAction.timeframe || "").trim().toLowerCase();
+    timeframe =
+      strategyType === "grid"
+        ? "tick"
+        : allowedTfs.has(rawTf)
+          ? rawTf
+          : "1h";
+
+    if (typeof rawAction.auto_trade === "boolean") {
+      autoTrade = rawAction.auto_trade;
+    } else {
+      autoTrade = strategyType === "grid";
+    }
+
+    if (strategyType === "grid") {
+      lower = toPosNum(rawAction.lower);
+      upper = toPosNum(rawAction.upper);
+      const rawLevels = Number(rawAction.levels);
+      levels = Number.isFinite(rawLevels)
+        ? Math.max(2, Math.min(50, Math.round(rawLevels)))
+        : 5;
+      if (!lower || !upper || upper <= lower) {
+        strategyType = "ema_rsi";
+        timeframe = allowedTfs.has(rawTf) ? rawTf : "1h";
+        autoTrade =
+          typeof rawAction.auto_trade === "boolean"
+            ? rawAction.auto_trade
+            : false;
+        lower = null;
+        upper = null;
+        levels = null;
+      }
+    }
+  } else if (type === "add_dca") {
+    const rawInt = String(rawAction.interval || "1d").trim().toLowerCase();
+    interval = /^\d+[mhdw]$/.test(rawInt) ? rawInt : "1d";
+  } else if (type === "add_alert") {
+    const rawDir = String(rawAction.direction || "").trim().toLowerCase();
+    target = toPosNum(rawAction.target);
+    if ((rawDir !== "above" && rawDir !== "below") || !target) {
+      return null;
+    }
+    direction = rawDir;
+  }
+
+  return {
+    type,
+    symbol,
+    usdt,
+    strategy_type: strategyType,
+    timeframe,
+    auto_trade: autoTrade,
+    lower,
+    upper,
+    levels,
+    interval,
+    direction,
+    target,
+  };
 }
 
 async function runModelWithFallback(env, primaryModel, messages, requireJson = true) {

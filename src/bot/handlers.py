@@ -87,6 +87,25 @@ class _PendingEaPlan:
     expires_at: float
 
 
+@dataclass
+class _PendingChatAction:
+    user_id: int
+    chat_id: int
+    action_type: str  # "add_strat" | "add_dca" | "add_alert"
+    symbol: str
+    usdt: float
+    strategy_type: str | None = None  # "ema_rsi" | "grid" | "ea"
+    timeframe: str = "1h"
+    auto_trade: bool = False
+    lower: float | None = None
+    upper: float | None = None
+    levels: int = 5
+    interval: str = "1d"
+    direction: str | None = None
+    target: float | None = None
+    expires_at: float = 0.0
+
+
 def parse_interval_minutes(raw: str) -> int:
     """Parse human interval like 15m, 1h, 4h, 1d, 1w into integer minutes."""
     cleaned = raw.strip().lower()
@@ -123,6 +142,7 @@ class BotHandlers:
         self._ai_analyzer = ai_analyzer
         self._pending_cancel_all: dict[str, tuple[int, str | None]] = {}
         self._pending_ea_plans: dict[str, _PendingEaPlan] = {}
+        self._pending_chat_actions: dict[str, _PendingChatAction] = {}
 
     async def _require_auth(self, update: Update) -> bool:
         user = update.effective_user
@@ -849,8 +869,22 @@ class BotHandlers:
         )
         return text, markup
 
+    def _create_pending_chat_action(self, pending: _PendingChatAction) -> str:
+        """Store a short-lived pending chat automation proposal and return its token."""
+        now = time.time()
+        expired = [k for k, v in self._pending_chat_actions.items() if now > v.expires_at]
+        for key in expired:
+            self._pending_chat_actions.pop(key, None)
+        token = secrets.token_urlsafe(6)
+        pending.expires_at = now + 600.0
+        self._pending_chat_actions[token] = pending
+        return token
+
     def _build_chat_reply_markup(
-        self, suggested_action: Any | None
+        self,
+        user_id: int,
+        chat_id: int,
+        suggested_action: Any | None,
     ) -> InlineKeyboardMarkup:
         """Build optional 1-tap safe preview button plus chat memory/exit controls."""
         rows: list[list[InlineKeyboardButton]] = []
@@ -858,11 +892,19 @@ class BotHandlers:
             atype = getattr(suggested_action, "action_type", "")
             raw_sym = getattr(suggested_action, "symbol", None) or "BTC/USDT"
             try:
-                compact = self._exchange.normalize_symbol(raw_sym).replace("/", "")
+                symbol = self._exchange.normalize_symbol(raw_sym)
             except Exception:
-                compact = raw_sym.replace("/", "").upper()
-            if not compact:
-                compact = "BTCUSDT"
+                cleaned = raw_sym.replace("/", "").upper()
+                if cleaned.endswith("USDT") and len(cleaned) > 4:
+                    symbol = f"{cleaned[:-4]}/USDT"
+                else:
+                    symbol = "BTC/USDT"
+            compact = symbol.replace("/", "") or "BTCUSDT"
+            raw_usdt = getattr(suggested_action, "usdt", None) or 25.0
+            usdt_val = max(
+                10.0,
+                min(float(raw_usdt), float(self._settings.max_order_usdt)),
+            )
 
             if atype == "ea":
                 rows.append(
@@ -874,11 +916,7 @@ class BotHandlers:
                     ]
                 )
             elif atype == "buy":
-                raw_usdt = getattr(suggested_action, "usdt", None) or 25.0
-                usdt_int = max(
-                    10,
-                    min(int(round(float(raw_usdt))), int(self._settings.max_order_usdt)),
-                )
+                usdt_int = int(round(usdt_val))
                 rows.append(
                     [
                         InlineKeyboardButton(
@@ -912,6 +950,134 @@ class BotHandlers:
                         )
                     ]
                 )
+            elif atype == "strats":
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            "🤖 View My Strategies", callback_data="sub:strats"
+                        )
+                    ]
+                )
+            elif atype == "add_strat":
+                raw_stype = (
+                    getattr(suggested_action, "strategy_type", None) or "ema_rsi"
+                ).lower()
+                stype_map = {
+                    "ema": "ema_rsi",
+                    "ema_rsi": "ema_rsi",
+                    "grid": "grid",
+                    "ea": "ea",
+                    "ai_ea": "ea",
+                    "ai": "ea",
+                }
+                stype = stype_map.get(raw_stype, "ema_rsi")
+                raw_tf = (getattr(suggested_action, "timeframe", None) or "1h").lower()
+                valid_tfs = ("1m", "5m", "15m", "30m", "1h", "4h", "1d")
+                raw_auto = getattr(suggested_action, "auto_trade", None)
+                auto_trade = bool(raw_auto) if raw_auto is not None else (stype == "grid")
+                lower = getattr(suggested_action, "lower", None)
+                upper = getattr(suggested_action, "upper", None)
+                raw_levels = getattr(suggested_action, "levels", None) or 5
+                levels = max(2, min(50, int(raw_levels)))
+
+                if stype == "grid":
+                    if (
+                        lower is None
+                        or upper is None
+                        or float(lower) <= 0
+                        or float(upper) <= float(lower)
+                    ):
+                        stype = "ema_rsi"
+                        timeframe = raw_tf if raw_tf in valid_tfs else "1h"
+                        auto_trade = bool(raw_auto) if raw_auto is not None else False
+                        lower = None
+                        upper = None
+                    else:
+                        timeframe = "tick"
+                        lower = float(lower)
+                        upper = float(upper)
+                else:
+                    timeframe = raw_tf if raw_tf in valid_tfs else "1h"
+                    lower = None
+                    upper = None
+
+                token = self._create_pending_chat_action(
+                    _PendingChatAction(
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        action_type="add_strat",
+                        symbol=symbol,
+                        usdt=usdt_val,
+                        strategy_type=stype,
+                        timeframe=timeframe,
+                        auto_trade=auto_trade,
+                        lower=lower,
+                        upper=upper,
+                        levels=levels,
+                    )
+                )
+                labels = {"ema_rsi": "EMA+RSI", "grid": "Grid", "ea": "Auto-EA"}
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            f"➕ Preview {labels[stype]} ({compact})",
+                            callback_data=f"chatact:prev:{token}",
+                        )
+                    ]
+                )
+            elif atype == "add_dca":
+                interval = (
+                    getattr(suggested_action, "interval", None) or "1d"
+                ).lower()
+                try:
+                    parse_interval_minutes(interval)
+                except ValueError:
+                    interval = "1d"
+                token = self._create_pending_chat_action(
+                    _PendingChatAction(
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        action_type="add_dca",
+                        symbol=symbol,
+                        usdt=usdt_val,
+                        interval=interval,
+                    )
+                )
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            f"🔄 Preview DCA ${int(round(usdt_val))}/{interval} ({compact})",
+                            callback_data=f"chatact:prev:{token}",
+                        )
+                    ]
+                )
+            elif atype == "add_alert":
+                direction = (
+                    getattr(suggested_action, "direction", None) or ""
+                ).lower()
+                raw_target = getattr(suggested_action, "target", None)
+                if direction in ("above", "below") and raw_target is not None:
+                    target_val = float(raw_target)
+                    if target_val > 0:
+                        token = self._create_pending_chat_action(
+                            _PendingChatAction(
+                                user_id=user_id,
+                                chat_id=chat_id,
+                                action_type="add_alert",
+                                symbol=symbol,
+                                usdt=usdt_val,
+                                direction=direction,
+                                target=target_val,
+                            )
+                        )
+                        rows.append(
+                            [
+                                InlineKeyboardButton(
+                                    f"🔔 Preview Alert {compact} {direction} {fmt_num(target_val)}",
+                                    callback_data=f"chatact:prev:{token}",
+                                )
+                            ]
+                        )
 
         rows.append(
             [
@@ -964,7 +1130,8 @@ class BotHandlers:
             await self._reply(update, f"❌ Could not complete AI Chat: {esc(exc)}")
             return
 
-        markup = self._build_chat_reply_markup(reply.suggested_action)
+        chat_id = chat_obj.id if chat_obj is not None else user_id
+        markup = self._build_chat_reply_markup(user_id, chat_id, reply.suggested_action)
         await self._reply(update, format_chat_reply(reply), reply_markup=markup)
 
     async def chat(
@@ -1899,6 +2066,10 @@ class BotHandlers:
             await self._cb_chat(query, context, user.id, parts)
             return
 
+        if action == "chatact" and len(parts) == 3:
+            await self._cb_chat_action(query, user.id, parts)
+            return
+
         if action == "qb" and len(parts) == 3:
             await self._cb_quick_buy(query, user.id, parts[1], parts[2])
             return
@@ -2395,9 +2566,242 @@ class BotHandlers:
                 await self._safe_edit(query, f"❌ Could not complete AI Chat: {esc(exc)}")
                 return
 
-            markup = self._build_chat_reply_markup(reply.suggested_action)
+            chat_id = msg.chat_id if msg is not None else user_id
+            markup = self._build_chat_reply_markup(
+                user_id, chat_id, reply.suggested_action
+            )
             await self._safe_edit(query, format_chat_reply(reply), reply_markup=markup)
             return
+
+        await self._safe_edit(query, "⚠️ Unknown chat action.")
+
+    async def _cb_chat_action(
+        self, query, user_id: int, parts: list[str]
+    ) -> None:
+        sub, token = parts[1], parts[2]
+        if sub == "no":
+            entry = self._pending_chat_actions.get(token)
+            if entry is not None and entry.user_id != user_id:
+                await self._safe_edit(query, "⛔ This confirmation belongs to another user.")
+                return
+            self._pending_chat_actions.pop(token, None)
+            await self._safe_edit(
+                query,
+                "❌ Cancelled — nothing was added.",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("💬 Chat Hub", callback_data="sub:chat"),
+                            InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home"),
+                        ]
+                    ]
+                ),
+            )
+            return
+
+        pending = self._pending_chat_actions.get(token)
+        if pending is None:
+            await self._safe_edit(
+                query, "⌛ This preview has expired. Ask AI Chat again to create a fresh one."
+            )
+            return
+        if pending.user_id != user_id:
+            await self._safe_edit(query, "⛔ This confirmation belongs to another user.")
+            return
+        if time.time() > pending.expires_at:
+            self._pending_chat_actions.pop(token, None)
+            await self._safe_edit(
+                query, "⌛ This preview has expired. Ask AI Chat again to create a fresh one."
+            )
+            return
+
+        if sub == "prev":
+            if pending.action_type == "add_strat":
+                stype = pending.strategy_type or "ema_rsi"
+                mode_str = (
+                    "AUTO (places live orders)"
+                    if pending.auto_trade
+                    else "NOTIFY (alerts only — safe mode)"
+                )
+                if stype == "grid" and pending.lower and pending.upper:
+                    desc = (
+                        f"🤖 <b>Preview Grid Strategy</b>\n"
+                        f"• Coin: <b>{esc(pending.symbol)}</b>\n"
+                        f"• Range: <code>{esc(fmt_num(pending.lower))}</code> – <code>{esc(fmt_num(pending.upper))}</code>\n"
+                        f"• Levels: <b>{pending.levels}</b> × <code>{pending.usdt:g} USDT</code>\n"
+                        f"• Mode: <b>AUTO</b>"
+                    )
+                elif stype == "ea":
+                    desc = (
+                        f"🧠 <b>Preview Auto-EA Watcher</b>\n"
+                        f"• Coin: <b>{esc(pending.symbol)}</b> ({esc(pending.timeframe)})\n"
+                        f"• Order Size: <code>{pending.usdt:g} USDT</code>\n"
+                        f"• Min Confidence: <code>70%</code>\n"
+                        f"• Mode: <b>{mode_str}</b>"
+                    )
+                else:
+                    desc = (
+                        f"📈 <b>Preview EMA 9/21 + RSI Strategy</b>\n"
+                        f"• Coin: <b>{esc(pending.symbol)}</b> ({esc(pending.timeframe)})\n"
+                        f"• Order Size: <code>{pending.usdt:g} USDT</code>\n"
+                        f"• Mode: <b>{mode_str}</b>"
+                    )
+            elif pending.action_type == "add_dca":
+                desc = (
+                    f"🔄 <b>Preview Recurring DCA Plan</b>\n"
+                    f"• Coin: <b>{esc(pending.symbol)}</b>\n"
+                    f"• Buy Size: <code>{pending.usdt:g} USDT</code>\n"
+                    f"• Every: <code>{esc(pending.interval)}</code>"
+                )
+            else:
+                target_str = fmt_num(pending.target or 0.0)
+                desc = (
+                    f"🔔 <b>Preview Price Alert</b>\n"
+                    f"• Coin: <b>{esc(pending.symbol)}</b>\n"
+                    f"• Trigger: <b>{esc(str(pending.direction))}</b> <code>{esc(target_str)}</code>"
+                )
+
+            markup = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "✅ Confirm & Activate", callback_data=f"chatact:ok:{token}"
+                        ),
+                        InlineKeyboardButton("❌ Cancel", callback_data=f"chatact:no:{token}"),
+                    ]
+                ]
+            )
+            await self._safe_edit(query, desc, reply_markup=markup)
+            return
+
+        if sub == "ok":
+            self._pending_chat_actions.pop(token, None)
+            if pending.action_type == "add_strat":
+                stype = pending.strategy_type or "ema_rsi"
+                if stype == "grid" and pending.lower and pending.upper:
+                    strat_cfg = self._storage.add_strategy(
+                        user_id=user_id,
+                        chat_id=pending.chat_id,
+                        strategy_type="grid",
+                        symbol=pending.symbol,
+                        timeframe="tick",
+                        params={
+                            "lower": pending.lower,
+                            "upper": pending.upper,
+                            "levels": pending.levels,
+                            "usdt_per_grid": pending.usdt,
+                            "last_idx": None,
+                        },
+                        auto_trade=True,
+                    )
+                    msg_text = (
+                        f"🤖 <b>Grid Strategy #{strat_cfg.id} Activated</b>\n"
+                        f"<b>{esc(pending.symbol)}</b> range "
+                        f"<code>{esc(fmt_num(pending.lower))}</code>–<code>{esc(fmt_num(pending.upper))}</code>"
+                    )
+                elif stype == "ea":
+                    strat_cfg = self._storage.add_strategy(
+                        user_id=user_id,
+                        chat_id=pending.chat_id,
+                        strategy_type="ea",
+                        symbol=pending.symbol,
+                        timeframe=pending.timeframe,
+                        params={
+                            "usdt_amount": pending.usdt,
+                            "min_confidence": 70,
+                            "interval_minutes": 60,
+                        },
+                        auto_trade=pending.auto_trade,
+                    )
+                    mode_lbl = "AUTO" if pending.auto_trade else "NOTIFY"
+                    msg_text = (
+                        f"🧠 <b>Auto-EA Watcher #{strat_cfg.id} Activated</b>\n"
+                        f"<b>{esc(pending.symbol)}</b> ({esc(pending.timeframe)}) | "
+                        f"Size: <code>{pending.usdt:g} USDT</code> | Mode: <b>{mode_lbl}</b>"
+                    )
+                else:
+                    strat_cfg = self._storage.add_strategy(
+                        user_id=user_id,
+                        chat_id=pending.chat_id,
+                        strategy_type="ema_rsi",
+                        symbol=pending.symbol,
+                        timeframe=pending.timeframe,
+                        params={"usdt_amount": pending.usdt},
+                        auto_trade=pending.auto_trade,
+                    )
+                    mode_lbl = "AUTO" if pending.auto_trade else "NOTIFY"
+                    msg_text = (
+                        f"🤖 <b>EMA/RSI Strategy #{strat_cfg.id} Activated</b>\n"
+                        f"<b>{esc(pending.symbol)}</b> ({esc(pending.timeframe)}) | "
+                        f"Size: <code>{pending.usdt:g} USDT</code> | Mode: <b>{mode_lbl}</b>"
+                    )
+                await self._safe_edit(
+                    query,
+                    msg_text,
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton(
+                                    "🤖 View Strategies", callback_data="sub:strats"
+                                ),
+                                InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home"),
+                            ]
+                        ]
+                    ),
+                )
+                return
+
+            if pending.action_type == "add_dca":
+                interval_min = parse_interval_minutes(pending.interval)
+                plan = self._storage.add_dca(
+                    user_id=user_id,
+                    chat_id=pending.chat_id,
+                    symbol=pending.symbol,
+                    usdt_amount=pending.usdt,
+                    interval_minutes=interval_min,
+                )
+                await self._safe_edit(
+                    query,
+                    f"🔄 <b>DCA Plan #{plan.id} Activated</b>\n"
+                    f"<b>{esc(pending.symbol)}</b> — <code>{pending.usdt:g} USDT</code> every <code>{esc(pending.interval)}</code>",
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton("🔄 View DCA Plans", callback_data="sub:dca"),
+                                InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home"),
+                            ]
+                        ]
+                    ),
+                )
+                return
+
+            if (
+                pending.action_type == "add_alert"
+                and pending.direction in ("above", "below")
+                and pending.target is not None
+            ):
+                rule = self._storage.add_alert(
+                    user_id=user_id,
+                    chat_id=pending.chat_id,
+                    alert_type="price",
+                    symbol=pending.symbol,
+                    direction=pending.direction,  # type: ignore[arg-type]
+                    target=pending.target,
+                )
+                await self._safe_edit(
+                    query,
+                    f"🔔 <b>Price Alert #{rule.id} Activated</b>\n"
+                    f"<b>{esc(pending.symbol)}</b> {esc(pending.direction)} <code>{esc(fmt_num(pending.target))}</code>",
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton("🔔 View Alerts", callback_data="menu:alt"),
+                                InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home"),
+                            ]
+                        ]
+                    ),
+                )
+                return
 
         await self._safe_edit(query, "⚠️ Unknown chat action.")
 
