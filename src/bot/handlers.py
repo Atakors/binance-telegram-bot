@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import secrets
 import time
 from dataclasses import dataclass
@@ -112,6 +113,75 @@ class _PendingChatAction:
     expires_at: float = 0.0
 
 
+@dataclass
+class _PendingCustomInput:
+    kind: Literal["buy", "sell", "chat_action", "ea_auto"]
+    symbol: str
+    token: str | None = None
+    expires_at: float = 0.0
+
+
+def parse_custom_trade_input(
+    raw_text: str, side: Literal["buy", "sell"], base_asset: str
+) -> tuple[Literal["spec", "pct"], str | float]:
+    """Parse user custom trade input into ('pct', pct) or ('spec', raw_amount)."""
+    cleaned = raw_text.strip().replace(",", "")
+    if not cleaned:
+        raise ValueError("Please enter an amount.")
+
+    if side == "sell" and cleaned.endswith("%"):
+        try:
+            pct = float(cleaned[:-1].strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid percentage: {raw_text}") from exc
+        if not math.isfinite(pct) or pct <= 0 or pct > 100:
+            raise ValueError("Sell percentage must be between 1% and 100%.")
+        return "pct", pct
+
+    no_dollar = cleaned[1:].strip() if cleaned.startswith("$") else cleaned
+    low = no_dollar.lower()
+    if low.endswith("usdt"):
+        num_str = low[:-4].strip()
+        is_base = False
+    elif base_asset and low.endswith(base_asset.lower()):
+        num_str = low[: -len(base_asset)].strip()
+        is_base = True
+    else:
+        num_str = low
+        is_base = False
+
+    try:
+        val = float(num_str)
+    except ValueError as exc:
+        raise ValueError(f"Could not read amount '{raw_text}'.") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError("Amount must be greater than zero.")
+
+    if is_base:
+        return "spec", f"{val:.12f}"
+    return "spec", f"{val:g}usdt"
+
+
+def parse_custom_usdt_input(raw_text: str, max_order_usdt: float) -> float:
+    """Parse a positive USDT dollar amount capped to MAX_ORDER_USDT."""
+    cleaned = raw_text.strip().replace(",", "")
+    if cleaned.startswith("$"):
+        cleaned = cleaned[1:].strip()
+    if cleaned.lower().endswith("usdt"):
+        cleaned = cleaned[:-4].strip()
+    try:
+        val = float(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Could not read dollar amount '{raw_text}'.") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError("Dollar amount must be greater than zero.")
+    if val > max_order_usdt:
+        raise ValueError(
+            f"Amount ${val:g} exceeds MAX_ORDER_USDT (${max_order_usdt:g})."
+        )
+    return round(val, 2)
+
+
 def parse_interval_minutes(raw: str) -> int:
     """Parse human interval like 15m, 1h, 4h, 1d, 1w into integer minutes."""
     cleaned = raw.strip().lower()
@@ -149,6 +219,7 @@ class BotHandlers:
         self._pending_cancel_all: dict[str, tuple[int, str | None]] = {}
         self._pending_ea_plans: dict[str, _PendingEaPlan] = {}
         self._pending_chat_actions: dict[str, _PendingChatAction] = {}
+        self._awaiting_custom_amount: dict[int, _PendingCustomInput] = {}
 
     async def _require_auth(self, update: Update) -> bool:
         user = update.effective_user
@@ -766,6 +837,9 @@ class BotHandlers:
                     InlineKeyboardButton(
                         f"🤖 {base} Auto ($50)", callback_data=f"eastart:{compact}:auto"
                     ),
+                    InlineKeyboardButton(
+                        "✏️ Custom $", callback_data=f"camt:ea:{compact}"
+                    ),
                 ]
             )
         rows.append([InlineKeyboardButton("⬅️ Expert Advisor", callback_data="sub:ea")])
@@ -1315,6 +1389,27 @@ class BotHandlers:
             return
 
         label = update.effective_message.text.strip()
+        menu_labels = {
+            "💬 AI Chat",
+            "🎛 Main Menu",
+            "🤖 Expert Advisor",
+            "📊 Markets & Charts",
+            "💱 Quick Trade",
+            "🛡 Safety & Alerts",
+            "💼 Portfolio",
+            "⚙️ Bots & Settings",
+        }
+        if label in menu_labels:
+            self._awaiting_custom_amount.pop(user.id, None)
+        else:
+            pending_in = self._awaiting_custom_amount.get(user.id)
+            if pending_in is not None:
+                if time.time() > pending_in.expires_at:
+                    self._awaiting_custom_amount.pop(user.id, None)
+                else:
+                    await self._handle_custom_amount_input(update, user.id, label)
+                    return
+
         if label == "💬 AI Chat":
             self._storage.set_chat_mode(user.id, True)
             text, markup = self._build_chat_hub(user.id)
@@ -2198,6 +2293,10 @@ class BotHandlers:
             await self._cb_chat_action(query, user.id, parts)
             return
 
+        if action == "camt":
+            await self._cb_custom_amount(query, user.id, parts)
+            return
+
         if action == "qb" and len(parts) == 3:
             await self._cb_quick_buy(query, user.id, parts[1], parts[2])
             return
@@ -2455,6 +2554,10 @@ class BotHandlers:
                         InlineKeyboardButton("🔴 Sell 100%", callback_data=f"qs:{compact}:100"),
                     ],
                     [
+                        InlineKeyboardButton("✏️ Buy Custom $", callback_data=f"camt:buy:{compact}"),
+                        InlineKeyboardButton("✏️ Sell Custom", callback_data=f"camt:sell:{compact}"),
+                    ],
+                    [
                         InlineKeyboardButton("🧠 Expert Advisor", callback_data=f"ea:{compact}:1h"),
                         InlineKeyboardButton("📈 Charts / TA", callback_data=f"ta:{compact}:1h"),
                     ],
@@ -2484,7 +2587,12 @@ class BotHandlers:
                 [
                     InlineKeyboardButton("✅ Confirm", callback_data=f"ok:{token}"),
                     InlineKeyboardButton("❌ Cancel", callback_data=f"no:{token}"),
-                ]
+                ],
+                [
+                    InlineKeyboardButton(
+                        "✏️ Custom Amount", callback_data=f"camt:buy:{compact}"
+                    )
+                ],
             ]
         )
         await self._safe_edit(
@@ -2514,7 +2622,12 @@ class BotHandlers:
                 [
                     InlineKeyboardButton("✅ Confirm", callback_data=f"ok:{token}"),
                     InlineKeyboardButton("❌ Cancel", callback_data=f"no:{token}"),
-                ]
+                ],
+                [
+                    InlineKeyboardButton(
+                        "✏️ Custom Amount", callback_data=f"camt:sell:{compact}"
+                    )
+                ],
             ]
         )
         await self._safe_edit(
@@ -2770,96 +2883,7 @@ class BotHandlers:
             return
 
         if sub == "prev":
-            if pending.action_type == "add_strat":
-                stype = pending.strategy_type or "ema_rsi"
-                mode_str = (
-                    "AUTO (places live orders)"
-                    if pending.auto_trade
-                    else "NOTIFY (alerts only — safe mode)"
-                )
-                if stype == "grid" and pending.lower and pending.upper:
-                    desc = (
-                        f"🤖 <b>Preview Grid Strategy</b>\n"
-                        f"• Coin: <b>{esc(pending.symbol)}</b>\n"
-                        f"• Range: <code>{esc(fmt_num(pending.lower))}</code> – <code>{esc(fmt_num(pending.upper))}</code>\n"
-                        f"• Levels: <b>{pending.levels}</b> × <code>{pending.usdt:g} USDT</code>\n"
-                        f"• Mode: <b>AUTO</b>"
-                    )
-                elif stype == "ea":
-                    desc = (
-                        f"🧠 <b>Preview Auto-EA Watcher</b>\n"
-                        f"• Coin: <b>{esc(pending.symbol)}</b> ({esc(pending.timeframe)})\n"
-                        f"• Order Size: <code>{pending.usdt:g} USDT</code>\n"
-                        f"• Min Confidence: <code>70%</code>\n"
-                        f"• Mode: <b>{mode_str}</b>"
-                    )
-                else:
-                    desc = (
-                        f"📈 <b>Preview EMA 9/21 + RSI Strategy</b>\n"
-                        f"• Coin: <b>{esc(pending.symbol)}</b> ({esc(pending.timeframe)})\n"
-                        f"• Order Size: <code>{pending.usdt:g} USDT</code>\n"
-                        f"• Mode: <b>{mode_str}</b>"
-                    )
-            elif pending.action_type == "add_dca":
-                desc = (
-                    f"🔄 <b>Preview Recurring DCA Plan</b>\n"
-                    f"• Coin: <b>{esc(pending.symbol)}</b>\n"
-                    f"• Buy Size: <code>{pending.usdt:g} USDT</code>\n"
-                    f"• Every: <code>{esc(pending.interval)}</code>"
-                )
-            elif pending.action_type == "add_sltp":
-                bits: list[str] = []
-                if pending.stop_loss is not None:
-                    bits.append(f"• Stop-Loss Floor: <code>${esc(fmt_num(pending.stop_loss))}</code>")
-                if pending.trailing_pct is not None:
-                    bits.append(f"• Trailing Stop: <code>{pending.trailing_pct:g}%</code>")
-                if pending.take_profit is not None:
-                    bits.append(f"• Take-Profit Target: <code>${esc(fmt_num(pending.take_profit))}</code>")
-                details = "\n".join(bits) if bits else "• Protection enabled"
-                desc = (
-                    f"🛡 <b>Preview Safety Net Rule</b>\n"
-                    f"• Coin: <b>{esc(pending.symbol)}</b> (protects your free balance)\n"
-                    f"{details}"
-                )
-            elif pending.action_type == "toggle_strat":
-                desc = (
-                    f"⏯ <b>Preview Toggle Strategy #{pending.strategy_id}</b>\n"
-                    "This will flip the strategy between 🟢 ON and ⏸ OFF."
-                )
-            elif pending.action_type == "del_strat":
-                desc = (
-                    f"🗑 <b>Preview Delete Strategy #{pending.strategy_id}</b>\n"
-                    "This will permanently remove the strategy from your bot."
-                )
-            elif pending.action_type == "toggle_pause":
-                verb = "Pause ALL automated trading" if pending.paused else "Resume automated trading"
-                desc = (
-                    f"{'⏸' if pending.paused else '▶️'} <b>Preview Global Control</b>\n"
-                    f"• Action: <b>{verb}</b>"
-                )
-            elif pending.action_type == "add_watch":
-                desc = (
-                    f"⭐ <b>Preview Watchlist Update</b>\n"
-                    f"• Add <b>{esc(pending.symbol)}</b> to your watchlist"
-                )
-            else:
-                target_str = fmt_num(pending.target or 0.0)
-                desc = (
-                    f"🔔 <b>Preview Price Alert</b>\n"
-                    f"• Coin: <b>{esc(pending.symbol)}</b>\n"
-                    f"• Trigger: <b>{esc(str(pending.direction))}</b> <code>{esc(target_str)}</code>"
-                )
-
-            markup = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "✅ Confirm & Activate", callback_data=f"chatact:ok:{token}"
-                        ),
-                        InlineKeyboardButton("❌ Cancel", callback_data=f"chatact:no:{token}"),
-                    ]
-                ]
-            )
+            desc, markup = self._build_chat_action_preview(pending, token)
             await self._safe_edit(query, desc, reply_markup=markup)
             return
 
@@ -3122,6 +3146,335 @@ class BotHandlers:
                 return
 
         await self._safe_edit(query, "⚠️ Unknown chat action.")
+
+    def _build_chat_action_preview(
+        self, pending: _PendingChatAction, token: str
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        """Build formatted preview text and confirmation keyboard for a pending chat action."""
+        if pending.action_type == "add_strat":
+            stype = pending.strategy_type or "ema_rsi"
+            mode_str = (
+                "AUTO (places live orders)"
+                if pending.auto_trade
+                else "NOTIFY (alerts only — safe mode)"
+            )
+            if stype == "grid" and pending.lower and pending.upper:
+                desc = (
+                    f"🤖 <b>Preview Grid Strategy</b>\n"
+                    f"• Coin: <b>{esc(pending.symbol)}</b>\n"
+                    f"• Range: <code>{esc(fmt_num(pending.lower))}</code> – <code>{esc(fmt_num(pending.upper))}</code>\n"
+                    f"• Levels: <b>{pending.levels}</b> × <code>{pending.usdt:g} USDT</code>\n"
+                    f"• Mode: <b>AUTO</b>"
+                )
+            elif stype == "ea":
+                desc = (
+                    f"🧠 <b>Preview Auto-EA Watcher</b>\n"
+                    f"• Coin: <b>{esc(pending.symbol)}</b> ({esc(pending.timeframe)})\n"
+                    f"• Order Size: <code>{pending.usdt:g} USDT</code>\n"
+                    f"• Min Confidence: <code>70%</code>\n"
+                    f"• Mode: <b>{mode_str}</b>"
+                )
+            else:
+                desc = (
+                    f"📈 <b>Preview EMA 9/21 + RSI Strategy</b>\n"
+                    f"• Coin: <b>{esc(pending.symbol)}</b> ({esc(pending.timeframe)})\n"
+                    f"• Order Size: <code>{pending.usdt:g} USDT</code>\n"
+                    f"• Mode: <b>{mode_str}</b>"
+                )
+        elif pending.action_type == "add_dca":
+            desc = (
+                f"🔄 <b>Preview Recurring DCA Plan</b>\n"
+                f"• Coin: <b>{esc(pending.symbol)}</b>\n"
+                f"• Buy Size: <code>{pending.usdt:g} USDT</code>\n"
+                f"• Every: <code>{esc(pending.interval)}</code>"
+            )
+        elif pending.action_type == "add_sltp":
+            bits: list[str] = []
+            if pending.stop_loss is not None:
+                bits.append(f"• Stop-Loss Floor: <code>${esc(fmt_num(pending.stop_loss))}</code>")
+            if pending.trailing_pct is not None:
+                bits.append(f"• Trailing Stop: <code>{pending.trailing_pct:g}%</code>")
+            if pending.take_profit is not None:
+                bits.append(f"• Take-Profit Target: <code>${esc(fmt_num(pending.take_profit))}</code>")
+            details = "\n".join(bits) if bits else "• Protection enabled"
+            desc = (
+                f"🛡 <b>Preview Safety Net Rule</b>\n"
+                f"• Coin: <b>{esc(pending.symbol)}</b> (protects your free balance)\n"
+                f"{details}"
+            )
+        elif pending.action_type == "toggle_strat":
+            desc = (
+                f"⏯ <b>Preview Toggle Strategy #{pending.strategy_id}</b>\n"
+                "This will flip the strategy between 🟢 ON and ⏸ OFF."
+            )
+        elif pending.action_type == "del_strat":
+            desc = (
+                f"🗑 <b>Preview Delete Strategy #{pending.strategy_id}</b>\n"
+                "This will permanently remove the strategy from your bot."
+            )
+        elif pending.action_type == "toggle_pause":
+            verb = (
+                "Pause ALL automated trading"
+                if pending.paused
+                else "Resume automated trading"
+            )
+            desc = (
+                f"{'⏸' if pending.paused else '▶️'} <b>Preview Global Control</b>\n"
+                f"• Action: <b>{verb}</b>"
+            )
+        elif pending.action_type == "add_watch":
+            desc = (
+                f"⭐ <b>Preview Watchlist Update</b>\n"
+                f"• Add <b>{esc(pending.symbol)}</b> to your watchlist"
+            )
+        else:
+            target_str = fmt_num(pending.target or 0.0)
+            desc = (
+                f"🔔 <b>Preview Price Alert</b>\n"
+                f"• Coin: <b>{esc(pending.symbol)}</b>\n"
+                f"• Trigger: <b>{esc(str(pending.direction))}</b> <code>{esc(target_str)}</code>"
+            )
+
+        kb_rows = [
+            [
+                InlineKeyboardButton(
+                    "✅ Confirm & Activate", callback_data=f"chatact:ok:{token}"
+                ),
+                InlineKeyboardButton("❌ Cancel", callback_data=f"chatact:no:{token}"),
+            ]
+        ]
+        if pending.action_type in ("add_strat", "add_dca"):
+            kb_rows.append(
+                [
+                    InlineKeyboardButton(
+                        "✏️ Custom Amount ($)", callback_data=f"camt:chat:{token}"
+                    )
+                ]
+            )
+        return desc, InlineKeyboardMarkup(kb_rows)
+
+    async def _cb_custom_amount(
+        self, query, user_id: int, parts: list[str]
+    ) -> None:
+        sub = parts[1] if len(parts) > 1 else ""
+        cancel_markup = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("❌ Cancel", callback_data="camt:cancel")]]
+        )
+
+        if sub == "cancel":
+            self._awaiting_custom_amount.pop(user_id, None)
+            await self._safe_edit(
+                query,
+                "❌ Custom amount cancelled.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home")]]
+                ),
+            )
+            return
+
+        if sub in ("buy", "sell") and len(parts) == 3:
+            try:
+                symbol = self._exchange.normalize_symbol(parts[2])
+            except ExchangeError as exc:
+                await self._safe_edit(query, f"❌ {esc(exc)}")
+                return
+            base = symbol.split("/")[0]
+            self._awaiting_custom_amount[user_id] = _PendingCustomInput(
+                kind=sub, symbol=symbol, expires_at=time.time() + 300.0
+            )
+            if sub == "buy":
+                prompt = (
+                    f"✏️ <b>Custom Buy — {esc(symbol)}</b>\n"
+                    f"Type the dollar amount to buy (for example <code>35</code> or <code>$120</code>, "
+                    f"or <code>0.002 {esc(base)}</code>).\n"
+                    f"Max order: <code>${self._settings.max_order_usdt:g}</code>."
+                )
+            else:
+                prompt = (
+                    f"✏️ <b>Custom Sell — {esc(symbol)}</b>\n"
+                    f"Type how much to sell — a percentage like <code>30%</code>, "
+                    f"a dollar amount like <code>$40</code>, or a coin quantity like <code>0.5 {esc(base)}</code>."
+                )
+            await self._safe_edit(query, prompt, reply_markup=cancel_markup)
+            return
+
+        if sub == "ea" and len(parts) == 3:
+            try:
+                symbol = self._exchange.normalize_symbol(parts[2])
+            except ExchangeError as exc:
+                await self._safe_edit(query, f"❌ {esc(exc)}")
+                return
+            self._awaiting_custom_amount[user_id] = _PendingCustomInput(
+                kind="ea_auto", symbol=symbol, expires_at=time.time() + 300.0
+            )
+            await self._safe_edit(
+                query,
+                f"✏️ <b>Custom Auto-EA Budget — {esc(symbol)}</b>\n"
+                f"Type the USDT budget per trade (for example <code>25</code> or <code>150</code>, "
+                f"max <code>${self._settings.max_order_usdt:g}</code>).",
+                reply_markup=cancel_markup,
+            )
+            return
+
+        if sub == "chat" and len(parts) == 3:
+            token = parts[2]
+            pending = self._pending_chat_actions.get(token)
+            if pending is None or pending.user_id != user_id or time.time() > pending.expires_at:
+                await self._safe_edit(
+                    query, "⌛ This preview has expired. Ask AI Chat again to create a fresh one."
+                )
+                return
+            self._awaiting_custom_amount[user_id] = _PendingCustomInput(
+                kind="chat_action",
+                symbol=pending.symbol,
+                token=token,
+                expires_at=time.time() + 300.0,
+            )
+            await self._safe_edit(
+                query,
+                f"✏️ <b>Custom Amount — {esc(pending.symbol)}</b>\n"
+                f"Current size: <code>${pending.usdt:g} USDT</code>.\n"
+                f"Type a new dollar amount (for example <code>25</code> or <code>120</code>, "
+                f"max <code>${self._settings.max_order_usdt:g}</code>).",
+                reply_markup=cancel_markup,
+            )
+            return
+
+        await self._safe_edit(query, "⚠️ Unknown custom amount option.")
+
+    async def _handle_custom_amount_input(
+        self, update: Update, user_id: int, text: str
+    ) -> None:
+        pending_in = self._awaiting_custom_amount.get(user_id)
+        if pending_in is None:
+            return
+
+        cancel_markup = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("❌ Cancel", callback_data="camt:cancel")]]
+        )
+        if text.strip().lower() in ("cancel", "stop", "exit"):
+            self._awaiting_custom_amount.pop(user_id, None)
+            await self._reply(
+                update,
+                "❌ Custom amount cancelled.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home")]]
+                ),
+            )
+            return
+
+        chat_obj = getattr(update, "effective_chat", None)
+        chat_id = chat_obj.id if chat_obj is not None else user_id
+
+        if pending_in.kind in ("buy", "sell"):
+            base_asset = pending_in.symbol.split("/")[0]
+            compact = pending_in.symbol.replace("/", "")
+            try:
+                mode, val = parse_custom_trade_input(
+                    text, pending_in.kind, base_asset
+                )
+                if mode == "pct":
+                    free_base = await self._exchange.get_free_balance(base_asset)
+                    qty = free_base * (float(val) / 100.0)
+                    if qty <= 0:
+                        raise ExchangeError(
+                            f"No free {base_asset} balance available to sell."
+                        )
+                    spec = f"{qty:.12f}"
+                else:
+                    spec = str(val)
+                preview = await self._exchange.preview_order(
+                    pending_in.symbol, pending_in.kind, spec
+                )
+            except (ValueError, ExchangeError) as exc:
+                await self._reply(
+                    update,
+                    f"⚠️ {esc(exc)}\nTry again or tap Cancel.",
+                    reply_markup=cancel_markup,
+                )
+                return
+
+            self._awaiting_custom_amount.pop(user_id, None)
+            token = self._pending_orders.create(user_id, preview)
+            markup = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("✅ Confirm", callback_data=f"ok:{token}"),
+                        InlineKeyboardButton("❌ Cancel", callback_data=f"no:{token}"),
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            "✏️ Custom Amount",
+                            callback_data=f"camt:{pending_in.kind}:{compact}",
+                        )
+                    ],
+                ]
+            )
+            await self._reply(
+                update,
+                format_order_preview(preview, self._settings.mode_label),
+                reply_markup=markup,
+            )
+            return
+
+        if pending_in.kind == "chat_action" and pending_in.token:
+            pending = self._pending_chat_actions.get(pending_in.token)
+            if (
+                pending is None
+                or pending.user_id != user_id
+                or time.time() > pending.expires_at
+            ):
+                self._awaiting_custom_amount.pop(user_id, None)
+                await self._reply(
+                    update,
+                    "⌛ That preview has expired. Ask AI Chat again to create a fresh one.",
+                )
+                return
+            try:
+                val = parse_custom_usdt_input(text, self._settings.max_order_usdt)
+            except ValueError as exc:
+                await self._reply(
+                    update,
+                    f"⚠️ {esc(exc)}\nTry again or tap Cancel.",
+                    reply_markup=cancel_markup,
+                )
+                return
+
+            self._awaiting_custom_amount.pop(user_id, None)
+            pending.usdt = val
+            pending.expires_at = time.time() + 600.0
+            desc, markup = self._build_chat_action_preview(pending, pending_in.token)
+            await self._reply(update, desc, reply_markup=markup)
+            return
+
+        if pending_in.kind == "ea_auto":
+            try:
+                val = parse_custom_usdt_input(text, self._settings.max_order_usdt)
+            except ValueError as exc:
+                await self._reply(
+                    update,
+                    f"⚠️ {esc(exc)}\nTry again or tap Cancel.",
+                    reply_markup=cancel_markup,
+                )
+                return
+
+            self._awaiting_custom_amount.pop(user_id, None)
+            pending = _PendingChatAction(
+                user_id=user_id,
+                chat_id=chat_id,
+                action_type="add_strat",
+                symbol=pending_in.symbol,
+                usdt=val,
+                strategy_type="ea",
+                timeframe="1h",
+                auto_trade=True,
+            )
+            token = self._create_pending_chat_action(pending)
+            desc, markup = self._build_chat_action_preview(pending, token)
+            await self._reply(update, desc, reply_markup=markup)
+            return
+
+        self._awaiting_custom_amount.pop(user_id, None)
 
     async def _cb_book(self, query, compact: str) -> None:
         back = InlineKeyboardMarkup(

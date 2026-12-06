@@ -896,3 +896,143 @@ async def test_ai_chat_beginner_history_sltp_and_controls() -> None:
     await handlers.on_callback(cb_tpo, SimpleNamespace())
     assert storage.is_trading_paused() is True
     storage.close()
+
+
+async def test_custom_amount_buy_sell_chat_strategy_and_ea() -> None:
+    settings = Settings(
+        _env_file=None,
+        ALLOWED_USER_IDS="100",
+        BINANCE_API_KEY="k",
+        BINANCE_API_SECRET="s",
+        MAX_ORDER_USDT=500.0,
+        CF_ANALYZER_URL="https://example.workers.dev",
+    )
+    storage = BotStorage(":memory:")
+    storage.set_chat_mode(100, True)
+
+    exchange = AsyncMock(spec=BinanceService)
+    exchange.normalize_symbol.return_value = "BTC/USDT"
+    btc_ticker = TickerInfo("BTC/USDT", 50000.0, 49995.0, 50005.0, 1.0, 50500.0, 49000.0, 400000.0)
+    exchange.get_ticker.return_value = btc_ticker
+    exchange.get_tickers_batch.return_value = {"BTC/USDT": btc_ticker}
+    exchange.get_free_balance.side_effect = lambda asset: 1.0 if asset == "BTC" else 400.0
+    exchange.get_balances.return_value = PortfolioSnapshot(
+        balances=[AssetBalance("BTC", 1.0, 0.0, 1.0, 50000.0)],
+        total_usdt=50000.0,
+    )
+    exchange.get_open_orders.return_value = []
+    exchange.get_orderbook_summary.return_value = OrderBookSummary(
+        symbol="BTC/USDT",
+        bids=[(49995.0, 2.0)],
+        asks=[(50005.0, 1.5)],
+        spread_abs=10.0,
+        spread_pct=0.02,
+        bid_volume=2.0,
+        ask_volume=1.5,
+    )
+    ohlcv = []
+    p = 100.0
+    for i in range(61):
+        p += 1.0 if i % 2 == 0 else -0.5
+        ohlcv.append([i * 3600000.0, p - 0.5, p + 1.0, p - 1.0, p, 50.0])
+    exchange.get_ohlcv.return_value = ohlcv
+
+    def _preview_side_effect(sym: str, side: str, raw_amount: str) -> OrderPreview:
+        return OrderPreview(
+            symbol=sym,
+            side=side,  # type: ignore[arg-type]
+            order_type="market",
+            amount=0.001,
+            limit_price=None,
+            reference_price=50000.0,
+            estimated_total=35.0,
+            quote_currency="USDT",
+        )
+
+    exchange.preview_order.side_effect = _preview_side_effect
+
+    ai_analyzer = AsyncMock(spec=CloudflareAiAnalyzer)
+    handlers = BotHandlers(settings, exchange, PendingOrderStore(), storage, ai_analyzer)
+
+    def _make_text(text: str) -> tuple[SimpleNamespace, AsyncMock]:
+        reply_mock = AsyncMock()
+        upd = SimpleNamespace(
+            effective_user=SimpleNamespace(id=100, username="tester"),
+            effective_chat=SimpleNamespace(id=100),
+            effective_message=SimpleNamespace(text=text, reply_text=reply_mock),
+            callback_query=None,
+        )
+        return upd, reply_mock
+
+    # 1. Coin card renders Custom Buy & Custom Sell buttons
+    cb_coin, q_coin = _make_callback_update(100, "menu:coin:BTCUSDT")
+    await handlers.on_callback(cb_coin, SimpleNamespace())
+    coin_cbs = [
+        b.callback_data
+        for row in q_coin.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard
+        for b in row
+    ]
+    assert "camt:buy:BTCUSDT" in coin_cbs
+    assert "camt:sell:BTCUSDT" in coin_cbs
+
+    # 2. Custom Buy ("35") while Chat Mode is ON -> intercepts before AI chat
+    cb_buy, q_buy = _make_callback_update(100, "camt:buy:BTCUSDT")
+    await handlers.on_callback(cb_buy, SimpleNamespace())
+    assert "Custom Buy" in q_buy.edit_message_text.call_args.args[0]
+
+    u_amt, r_amt = _make_text("35")
+    await handlers.on_menu_button(u_amt, SimpleNamespace())
+    ai_analyzer.chat.assert_not_awaited()
+    exchange.preview_order.assert_awaited_with("BTC/USDT", "buy", "35usdt")
+    buy_prev_cbs = [
+        b.callback_data
+        for row in r_amt.call_args.kwargs["reply_markup"].inline_keyboard
+        for b in row
+    ]
+    assert any(c.startswith("ok:") for c in buy_prev_cbs)
+
+    # 3. Custom Sell ("30%") -> sells 30% of free balance (0.3 BTC)
+    cb_sell, _ = _make_callback_update(100, "camt:sell:BTCUSDT")
+    await handlers.on_callback(cb_sell, SimpleNamespace())
+    u_sell, r_sell = _make_text("30%")
+    await handlers.on_menu_button(u_sell, SimpleNamespace())
+    called_sym, called_side, called_spec = exchange.preview_order.call_args.args
+    assert (called_sym, called_side) == ("BTC/USDT", "sell")
+    assert abs(float(called_spec) - 0.3) < 1e-6
+
+    # 4. Over-cap value warns and stays waiting; Cancel clears state cleanly
+    cb_ea, _ = _make_callback_update(100, "camt:ea:BTCUSDT")
+    await handlers.on_callback(cb_ea, SimpleNamespace())
+    u_bad, r_bad = _make_text("9999")
+    await handlers.on_menu_button(u_bad, SimpleNamespace())
+    assert "exceeds MAX_ORDER_USDT" in r_bad.call_args.args[0]
+
+    u_ea_ok, r_ea_ok = _make_text("$120")
+    await handlers.on_menu_button(u_ea_ok, SimpleNamespace())
+    ea_rows = r_ea_ok.call_args.kwargs["reply_markup"].inline_keyboard
+    ea_ok_cb = ea_rows[0][0].callback_data
+    assert ea_ok_cb.startswith("chatact:ok:")
+
+    # Test updating chat strategy amount from preview via camt:chat:<token>
+    chat_custom_cb = ea_rows[1][0].callback_data
+    assert chat_custom_cb.startswith("camt:chat:")
+    cb_cc, _ = _make_callback_update(100, chat_custom_cb)
+    await handlers.on_callback(cb_cc, SimpleNamespace())
+    u_new, r_new = _make_text("75usdt")
+    await handlers.on_menu_button(u_new, SimpleNamespace())
+    final_ok_cb = r_new.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    cb_fin, _ = _make_callback_update(100, final_ok_cb)
+    await handlers.on_callback(cb_fin, SimpleNamespace())
+    strats = storage.list_strategies(100)
+    assert len(strats) == 1
+    assert strats[0].strategy_type == "ea"
+    assert strats[0].params["usdt_amount"] == 75.0
+    assert strats[0].auto_trade is True
+
+    # Test camt:cancel
+    cb_c2, _ = _make_callback_update(100, "camt:buy:BTCUSDT")
+    await handlers.on_callback(cb_c2, SimpleNamespace())
+    cb_can, q_can = _make_callback_update(100, "camt:cancel")
+    await handlers.on_callback(cb_can, SimpleNamespace())
+    assert "cancelled" in q_can.edit_message_text.call_args.args[0]
+    storage.close()
