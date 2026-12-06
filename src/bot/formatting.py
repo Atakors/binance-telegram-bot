@@ -19,6 +19,7 @@ from bot.indicators import TechnicalAnalysis
 from bot.storage import (
     AlertRule,
     DcaPlan,
+    JournalEntry,
     PnlReport,
     SlTpRule,
     StrategyConfig,
@@ -720,6 +721,22 @@ def format_ai_analysis(analysis: AiMarketAnalysis) -> str:
     return "\n".join(lines)
 
 
+def format_trade_journal(entries: list[JournalEntry], mode_label: str) -> str:
+    """Format multi-coin trade journal entries in simple HTML."""
+    header = f"📜 <b>Recent Trade History</b> [{esc(mode_label)}]\n━━━━━━━━━━━━━━━"
+    if not entries:
+        return f"{header}\nNo recorded trades yet."
+    lines = [header]
+    for entry in entries[:15]:
+        emoji = "🟢" if entry.side.lower() == "buy" else "🔴"
+        lines.append(
+            f"• {emoji} <b>{esc(entry.side.upper())}</b> <b>{esc(entry.symbol)}</b> — "
+            f"<code>{esc(fmt_num(entry.amount))}</code> @ <code>${esc(fmt_num(entry.price))}</code> "
+            f"(<code>${entry.cost_usdt:.2f}</code>) • <i>{esc(entry.source)}</i>"
+        )
+    return "\n".join(lines)
+
+
 def format_chat_welcome(mode_label: str, history_count: int) -> str:
     """Format the AI Chat Mode welcome & quick-starter hub."""
     mem_note = (
@@ -730,9 +747,10 @@ def format_chat_welcome(mode_label: str, history_count: int) -> str:
     return (
         f"💬 <b>AI Trading Chat — ON</b> [{esc(mode_label)}]\n"
         "━━━━━━━━━━━━━━━\n"
-        "Type any question in plain English (for example: <i>\"Should I take profit on SOL?\"</i> or <i>\"Why is BTC moving?\"</i>).\n\n"
+        "Ask anything in plain English — for example: <i>\"my orders history\"</i>, "
+        "<i>\"protect my SOL\"</i>, or <i>\"can you add a strategy?\"</i>.\n\n"
         f"{mem_note} • Slash commands still work anytime.\n"
-        "<i>Chat never executes a trade without your confirmation tap.</i>"
+        "<i>Chat never executes a trade or rule without your confirmation tap.</i>"
     )
 
 

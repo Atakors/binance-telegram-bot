@@ -82,6 +82,11 @@ class SuggestedAction:
     interval: str | None = None
     direction: str | None = None
     target: float | None = None
+    stop_loss: float | None = None
+    take_profit: float | None = None
+    trailing_pct: float | None = None
+    strategy_id: int | None = None
+    paused: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -336,6 +341,11 @@ class CloudflareAiAnalyzer:
                     else None
                 ),
                 target=_opt_float(raw_action.get("target")),
+                stop_loss=_opt_float(raw_action.get("stop_loss")),
+                take_profit=_opt_float(raw_action.get("take_profit")),
+                trailing_pct=_opt_float(raw_action.get("trailing_pct")),
+                strategy_id=_opt_int(raw_action.get("strategy_id")),
+                paused=_opt_bool(raw_action.get("paused")),
             )
 
         return ChatReply(
@@ -703,6 +713,40 @@ async def gather_chat_context(
         for s in pnl.symbols
     ]
 
+    now_ts = time.time()
+    recent_trades = [
+        {
+            "id": j.id,
+            "symbol": j.symbol,
+            "side": j.side,
+            "amount": round(j.amount, 8),
+            "price": round(j.price, 6),
+            "cost_usdt": round(j.cost_usdt, 2),
+            "source": j.source,
+            "minutes_ago": max(0, round((now_ts - j.created_at) / 60.0, 1)),
+        }
+        for j in journal[:15]
+    ]
+
+    open_orders_summary: list[dict[str, Any]] = []
+    if settings.has_binance_credentials:
+        try:
+            raw_orders = await exchange.get_open_orders()
+            if isinstance(raw_orders, list):
+                open_orders_summary = [
+                    {
+                        "order_id": o.order_id,
+                        "symbol": o.symbol,
+                        "side": o.side,
+                        "order_type": o.order_type,
+                        "price": o.price,
+                        "amount": round(o.amount, 8),
+                    }
+                    for o in raw_orders[:10]
+                ]
+        except ExchangeError:
+            pass
+
     active_rules = [
         {
             "id": r.id,
@@ -714,6 +758,12 @@ async def gather_chat_context(
             "highest_price": r.highest_price,
         }
         for r in storage.list_sl_tp(user_id, active_only=True)
+    ]
+    protected_syms = {r["symbol"] for r in active_rules}
+    unprotected_positions = [
+        p["symbol"]
+        for p in positions_pnl
+        if p["open_qty"] > 0 and p["symbol"] not in protected_syms
     ]
 
     active_alerts = [
@@ -797,6 +847,9 @@ async def gather_chat_context(
             "positions": positions_pnl,
         },
         "active_sl_tp_rules": active_rules,
+        "unprotected_positions": unprotected_positions,
+        "recent_trades": recent_trades,
+        "open_orders": open_orders_summary,
         "active_alerts": active_alerts,
         "dca_plans": dca_plans,
         "strategies": strategies,

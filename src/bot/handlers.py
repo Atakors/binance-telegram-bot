@@ -56,6 +56,7 @@ from bot.formatting import (
     format_strategies,
     format_ta,
     format_ticker,
+    format_trade_journal,
     format_trade_submenu,
     format_trades,
 )
@@ -103,6 +104,11 @@ class _PendingChatAction:
     interval: str = "1d"
     direction: str | None = None
     target: float | None = None
+    stop_loss: float | None = None
+    take_profit: float | None = None
+    trailing_pct: float | None = None
+    strategy_id: int | None = None
+    paused: bool | None = None
     expires_at: float = 0.0
 
 
@@ -847,15 +853,23 @@ class BotHandlers:
             [
                 [
                     InlineKeyboardButton(
-                        "📊 Review my portfolio", callback_data="chat:p:port"
+                        "📊 Portfolio & Risk Check", callback_data="chat:p:port"
+                    ),
+                    InlineKeyboardButton(
+                        "📜 My Recent Trades", callback_data="chat:p:hist"
                     ),
                 ],
                 [
                     InlineKeyboardButton(
-                        "🔍 Best setup now", callback_data="chat:p:best"
+                        "🛡 Protect My Coins", callback_data="chat:p:risk"
                     ),
                     InlineKeyboardButton(
-                        "🛡 Check my stops", callback_data="chat:p:risk"
+                        "🎓 Explain My Strategies", callback_data="chat:p:strats"
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
+                        "🔍 Safest Setup Now", callback_data="chat:p:best"
                     ),
                 ],
                 [
@@ -955,6 +969,30 @@ class BotHandlers:
                     [
                         InlineKeyboardButton(
                             "🤖 View My Strategies", callback_data="sub:strats"
+                        )
+                    ]
+                )
+            elif atype == "history":
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            "📜 View Trade History", callback_data="menu:hist"
+                        )
+                    ]
+                )
+            elif atype == "orders":
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            "📋 View Open Orders", callback_data="menu:ord"
+                        )
+                    ]
+                )
+            elif atype == "balance":
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            "💰 View Balances", callback_data="menu:bal"
                         )
                     ]
                 )
@@ -1078,6 +1116,96 @@ class BotHandlers:
                                 )
                             ]
                         )
+            elif atype == "add_sltp":
+                sl = getattr(suggested_action, "stop_loss", None)
+                tp = getattr(suggested_action, "take_profit", None)
+                trail = getattr(suggested_action, "trailing_pct", None)
+                if sl is not None or tp is not None or trail is not None:
+                    token = self._create_pending_chat_action(
+                        _PendingChatAction(
+                            user_id=user_id,
+                            chat_id=chat_id,
+                            action_type="add_sltp",
+                            symbol=symbol,
+                            usdt=usdt_val,
+                            stop_loss=float(sl) if sl is not None else None,
+                            take_profit=float(tp) if tp is not None else None,
+                            trailing_pct=float(trail) if trail is not None else None,
+                        )
+                    )
+                    rows.append(
+                        [
+                            InlineKeyboardButton(
+                                f"🛡 Preview Safety Net ({compact})",
+                                callback_data=f"chatact:prev:{token}",
+                            )
+                        ]
+                    )
+            elif atype in ("toggle_strat", "del_strat"):
+                sid = getattr(suggested_action, "strategy_id", None)
+                if sid is not None and int(sid) > 0:
+                    sid_int = int(sid)
+                    token = self._create_pending_chat_action(
+                        _PendingChatAction(
+                            user_id=user_id,
+                            chat_id=chat_id,
+                            action_type=atype,
+                            symbol=symbol,
+                            usdt=usdt_val,
+                            strategy_id=sid_int,
+                        )
+                    )
+                    btn_lbl = (
+                        f"⏯ Preview Toggle Strategy #{sid_int}"
+                        if atype == "toggle_strat"
+                        else f"🗑 Preview Delete Strategy #{sid_int}"
+                    )
+                    rows.append(
+                        [
+                            InlineKeyboardButton(
+                                btn_lbl, callback_data=f"chatact:prev:{token}"
+                            )
+                        ]
+                    )
+            elif atype == "toggle_pause":
+                raw_paused = getattr(suggested_action, "paused", None)
+                paused_val = bool(raw_paused) if raw_paused is not None else True
+                token = self._create_pending_chat_action(
+                    _PendingChatAction(
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        action_type="toggle_pause",
+                        symbol=symbol,
+                        usdt=usdt_val,
+                        paused=paused_val,
+                    )
+                )
+                btn_lbl = (
+                    "⏸ Preview Pause All Bots"
+                    if paused_val
+                    else "▶️ Preview Resume All Bots"
+                )
+                rows.append(
+                    [InlineKeyboardButton(btn_lbl, callback_data=f"chatact:prev:{token}")]
+                )
+            elif atype == "add_watch":
+                token = self._create_pending_chat_action(
+                    _PendingChatAction(
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        action_type="add_watch",
+                        symbol=symbol,
+                        usdt=usdt_val,
+                    )
+                )
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            f"⭐ Add {compact} to Watchlist",
+                            callback_data=f"chatact:prev:{token}",
+                        )
+                    ]
+                )
 
         rows.append(
             [
@@ -2258,6 +2386,15 @@ class BotHandlers:
                 await self._safe_edit(query, f"❌ {esc(exc)}", reply_markup=back_btn)
             return
 
+        if view == "hist":
+            entries = self._storage.list_journal(user_id, limit=15)
+            await self._safe_edit(
+                query,
+                format_trade_journal(entries, self._settings.mode_label),
+                reply_markup=back_btn,
+            )
+            return
+
         if view == "pnl":
             text = await self._build_pnl_text(user_id)
             await self._safe_edit(query, text, reply_markup=back_btn)
@@ -2537,9 +2674,26 @@ class BotHandlers:
 
         if sub == "p" and len(parts) == 3:
             prompts = {
-                "port": "Please review my current portfolio, open positions, and overall PnL in simple English.",
-                "best": "Looking at my watchlist coins right now, which one has the cleanest setup and why?",
-                "risk": "Please check my open positions, stop-loss/take-profit rules, and any risks I should watch.",
+                "port": (
+                    "Review my portfolio, PnL, and flag any coins I hold that "
+                    "do not have a stop-loss safety net yet."
+                ),
+                "hist": (
+                    "Summarize my recent trade history in simple English, point "
+                    "out any costly mistakes, and give me one habit tip."
+                ),
+                "best": (
+                    "Looking at my watchlist coins right now, what is the safest "
+                    "setup for a beginner — or should I wait?"
+                ),
+                "risk": (
+                    "Check my open coins and active stop-loss rules. If any coin "
+                    "I hold is unprotected, suggest a safe trailing stop or stop-loss I can activate."
+                ),
+                "strats": (
+                    "Explain all of my active strategies and DCA plans in simple English "
+                    "and tell me what each one is doing right now."
+                ),
             }
             prompt_text = prompts.get(parts[2])
             if not prompt_text:
@@ -2652,6 +2806,41 @@ class BotHandlers:
                     f"• Coin: <b>{esc(pending.symbol)}</b>\n"
                     f"• Buy Size: <code>{pending.usdt:g} USDT</code>\n"
                     f"• Every: <code>{esc(pending.interval)}</code>"
+                )
+            elif pending.action_type == "add_sltp":
+                bits: list[str] = []
+                if pending.stop_loss is not None:
+                    bits.append(f"• Stop-Loss Floor: <code>${esc(fmt_num(pending.stop_loss))}</code>")
+                if pending.trailing_pct is not None:
+                    bits.append(f"• Trailing Stop: <code>{pending.trailing_pct:g}%</code>")
+                if pending.take_profit is not None:
+                    bits.append(f"• Take-Profit Target: <code>${esc(fmt_num(pending.take_profit))}</code>")
+                details = "\n".join(bits) if bits else "• Protection enabled"
+                desc = (
+                    f"🛡 <b>Preview Safety Net Rule</b>\n"
+                    f"• Coin: <b>{esc(pending.symbol)}</b> (protects your free balance)\n"
+                    f"{details}"
+                )
+            elif pending.action_type == "toggle_strat":
+                desc = (
+                    f"⏯ <b>Preview Toggle Strategy #{pending.strategy_id}</b>\n"
+                    "This will flip the strategy between 🟢 ON and ⏸ OFF."
+                )
+            elif pending.action_type == "del_strat":
+                desc = (
+                    f"🗑 <b>Preview Delete Strategy #{pending.strategy_id}</b>\n"
+                    "This will permanently remove the strategy from your bot."
+                )
+            elif pending.action_type == "toggle_pause":
+                verb = "Pause ALL automated trading" if pending.paused else "Resume automated trading"
+                desc = (
+                    f"{'⏸' if pending.paused else '▶️'} <b>Preview Global Control</b>\n"
+                    f"• Action: <b>{verb}</b>"
+                )
+            elif pending.action_type == "add_watch":
+                desc = (
+                    f"⭐ <b>Preview Watchlist Update</b>\n"
+                    f"• Add <b>{esc(pending.symbol)}</b> to your watchlist"
                 )
             else:
                 target_str = fmt_num(pending.target or 0.0)
@@ -2796,6 +2985,135 @@ class BotHandlers:
                         [
                             [
                                 InlineKeyboardButton("🔔 View Alerts", callback_data="menu:alt"),
+                                InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home"),
+                            ]
+                        ]
+                    ),
+                )
+                return
+
+            if pending.action_type == "add_sltp":
+                base_asset = pending.symbol.split("/")[0]
+                try:
+                    free_base = await self._exchange.get_free_balance(base_asset)
+                    ticker = await self._exchange.get_ticker(pending.symbol)
+                except ExchangeError as exc:
+                    await self._safe_edit(query, f"❌ Could not read balance/price: {esc(exc)}")
+                    return
+
+                if free_base <= 0:
+                    await self._safe_edit(
+                        query,
+                        f"⚠️ You don't hold any free <b>{esc(base_asset)}</b> to protect right now.",
+                    )
+                    return
+
+                if pending.stop_loss is not None and pending.stop_loss >= ticker.last:
+                    await self._safe_edit(
+                        query,
+                        f"⚠️ Stop-Loss (<code>${esc(fmt_num(pending.stop_loss))}</code>) must be below "
+                        f"current price (<code>${esc(fmt_num(ticker.last))}</code>).",
+                    )
+                    return
+
+                if pending.take_profit is not None and pending.take_profit <= ticker.last:
+                    await self._safe_edit(
+                        query,
+                        f"⚠️ Take-Profit (<code>${esc(fmt_num(pending.take_profit))}</code>) must be above "
+                        f"current price (<code>${esc(fmt_num(ticker.last))}</code>).",
+                    )
+                    return
+
+                rule = self._storage.add_sl_tp(
+                    user_id=user_id,
+                    chat_id=pending.chat_id,
+                    symbol=pending.symbol,
+                    amount=free_base,
+                    stop_loss=pending.stop_loss,
+                    take_profit=pending.take_profit,
+                    trailing_pct=pending.trailing_pct,
+                    highest_price=ticker.last if pending.trailing_pct is not None else None,
+                )
+                await self._safe_edit(
+                    query,
+                    f"🛡 <b>Safety Rule #{rule.id} Activated</b>\n"
+                    f"Protecting <code>{esc(fmt_num(free_base))}</code> <b>{esc(pending.symbol)}</b>",
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton("🛡 View Risk Rules", callback_data="menu:rules"),
+                                InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home"),
+                            ]
+                        ]
+                    ),
+                )
+                return
+
+            if pending.action_type == "toggle_strat" and pending.strategy_id is not None:
+                new_state = self._storage.toggle_strategy(pending.strategy_id, user_id)
+                if new_state is None:
+                    msg = f"❌ Strategy <code>#{pending.strategy_id}</code> not found."
+                else:
+                    msg = (
+                        f"⏯ Strategy <code>#{pending.strategy_id}</code> is now "
+                        f"<b>{'🟢 ON' if new_state else '⏸ OFF'}</b>."
+                    )
+                await self._safe_edit(
+                    query,
+                    msg,
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton("🤖 View Strategies", callback_data="sub:strats"),
+                                InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home"),
+                            ]
+                        ]
+                    ),
+                )
+                return
+
+            if pending.action_type == "del_strat" and pending.strategy_id is not None:
+                deleted = self._storage.delete_strategy(pending.strategy_id, user_id)
+                msg = (
+                    f"🗑 Strategy <code>#{pending.strategy_id}</code> deleted."
+                    if deleted
+                    else f"❌ Strategy <code>#{pending.strategy_id}</code> not found."
+                )
+                await self._safe_edit(
+                    query,
+                    msg,
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton("🤖 View Strategies", callback_data="sub:strats"),
+                                InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home"),
+                            ]
+                        ]
+                    ),
+                )
+                return
+
+            if pending.action_type == "toggle_pause":
+                paused_state = bool(pending.paused)
+                self._storage.set_trading_paused(paused_state)
+                await self._safe_edit(
+                    query,
+                    f"{'⏸ Auto-trading is now PAUSED.' if paused_state else '▶️ Auto-trading is now RESUMED.'}",
+                    reply_markup=InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home")]]
+                    ),
+                )
+                return
+
+            if pending.action_type == "add_watch":
+                self._storage.add_watch(user_id, pending.symbol)
+                await self._safe_edit(
+                    query,
+                    f"⭐ Added <b>{esc(pending.symbol)}</b> to your watchlist.",
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton("📊 Markets & Charts", callback_data="sub:markets"),
                                 InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home"),
                             ]
                         ]

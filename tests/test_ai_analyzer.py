@@ -308,3 +308,111 @@ async def test_ai_analyzer_chat_add_strategy_action() -> None:
         upper=66000.0,
         levels=5,
     )
+
+
+async def test_ai_analyzer_chat_sltp_and_controls_and_context() -> None:
+    from unittest.mock import AsyncMock
+
+    from bot.ai_analyzer import gather_chat_context
+    from bot.exchange import (
+        AssetBalance,
+        BinanceService,
+        ExchangeError,
+        OpenOrder,
+        PortfolioSnapshot,
+    )
+    from bot.storage import BotStorage
+
+    actions = [
+        {
+            "ok": True,
+            "model": "@cf/google/gemma-4-26b-a4b-it",
+            "reply": "Set a 5% trailing stop on SOL.",
+            "suggested_action": {
+                "type": "add_sltp",
+                "symbol": "SOL/USDT",
+                "stop_loss": 92.0,
+                "take_profit": 120.0,
+                "trailing_pct": 5.0,
+            },
+        },
+        {
+            "ok": True,
+            "model": "@cf/google/gemma-4-26b-a4b-it",
+            "reply": "Ready to toggle strategy #2.",
+            "suggested_action": {"type": "toggle_strat", "strategy_id": 2},
+        },
+        {
+            "ok": True,
+            "model": "@cf/google/gemma-4-26b-a4b-it",
+            "reply": "Ready to pause all bots.",
+            "suggested_action": {"type": "toggle_pause", "paused": True},
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json=actions.pop(0))
+
+    settings = Settings(
+        _env_file=None,
+        BINANCE_API_KEY="k",
+        BINANCE_API_SECRET="s",
+        CF_ANALYZER_URL="https://example.workers.dev",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        analyzer = CloudflareAiAnalyzer(settings, client=client)
+        r1 = await analyzer.chat([{"role": "user", "content": "protect my SOL"}])
+        r2 = await analyzer.chat([{"role": "user", "content": "pause strategy 2"}])
+        r3 = await analyzer.chat([{"role": "user", "content": "pause bots"}])
+
+    assert r1.suggested_action == SuggestedAction(
+        action_type="add_sltp",
+        symbol="SOL/USDT",
+        stop_loss=92.0,
+        take_profit=120.0,
+        trailing_pct=5.0,
+    )
+    assert r2.suggested_action == SuggestedAction(
+        action_type="toggle_strat",
+        strategy_id=2,
+    )
+    assert r3.suggested_action == SuggestedAction(
+        action_type="toggle_pause",
+        paused=True,
+    )
+
+    storage = BotStorage(":memory:")
+    try:
+        storage.log_trade(100, "SOL/USDT", "buy", 2.0, 95.0, 190.0, "manual", "ord-1")
+        exchange = AsyncMock(spec=BinanceService)
+        exchange.normalize_symbol.side_effect = ExchangeError("skip")
+        sol_ticker = TickerInfo("SOL/USDT", 100.0, 99.9, 100.1, 2.5, 102.0, 96.0, 100000.0)
+        exchange.get_tickers_batch.return_value = {"SOL/USDT": sol_ticker}
+        exchange.get_balances.return_value = PortfolioSnapshot(
+            balances=[AssetBalance("SOL", 2.0, 0.0, 2.0, 200.0)],
+            total_usdt=200.0,
+        )
+        exchange.get_open_orders.return_value = [
+            OpenOrder(
+                order_id="o-77",
+                symbol="SOL/USDT",
+                side="sell",
+                order_type="limit",
+                price=125.0,
+                amount=1.0,
+                filled=0.0,
+                remaining=1.0,
+                status="open",
+            )
+        ]
+
+        ctx = await gather_chat_context(settings, exchange, storage, 100, "my orders history")
+        assert len(ctx["recent_trades"]) == 1
+        assert ctx["recent_trades"][0]["symbol"] == "SOL/USDT"
+        assert ctx["recent_trades"][0]["cost_usdt"] == 190.0
+        assert len(ctx["open_orders"]) == 1
+        assert ctx["open_orders"][0]["order_id"] == "o-77"
+        assert "SOL/USDT" in ctx["unprotected_positions"]
+    finally:
+        storage.close()

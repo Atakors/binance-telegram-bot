@@ -756,3 +756,143 @@ async def test_ai_chat_add_strategy_preview_and_confirm() -> None:
     assert "Cancelled" in q_no.edit_message_text.call_args.args[0]
     assert storage.list_dca(100) == []
     storage.close()
+
+
+async def test_ai_chat_beginner_history_sltp_and_controls() -> None:
+    settings = Settings(
+        _env_file=None,
+        ALLOWED_USER_IDS="100",
+        BINANCE_API_KEY="k",
+        BINANCE_API_SECRET="s",
+        MAX_ORDER_USDT=500.0,
+        CF_ANALYZER_URL="https://example.workers.dev",
+    )
+    storage = BotStorage(":memory:")
+    storage.set_chat_mode(100, True)
+    storage.log_trade(100, "SOL/USDT", "buy", 2.5, 95.0, 237.5, "manual", "ord-10")
+    strat = storage.add_strategy(
+        user_id=100,
+        chat_id=100,
+        strategy_type="ema_rsi",
+        symbol="BTC/USDT",
+        timeframe="1h",
+        params={"usdt_amount": 30.0},
+        auto_trade=False,
+    )
+
+    exchange = AsyncMock(spec=BinanceService)
+
+    def _norm(raw: str) -> str:
+        cleaned = raw.upper().replace("/", "")
+        if cleaned in ("BTC", "BTCUSDT"):
+            return "BTC/USDT"
+        if cleaned in ("SOL", "SOLUSDT"):
+            return "SOL/USDT"
+        raise ExchangeError(f"Unsupported: {raw}")
+
+    exchange.normalize_symbol.side_effect = _norm
+    sol_ticker = TickerInfo("SOL/USDT", 100.0, 99.9, 100.1, 3.0, 103.0, 96.0, 200000.0)
+    btc_ticker = TickerInfo("BTC/USDT", 50000.0, 49995.0, 50005.0, 1.0, 50500.0, 49000.0, 400000.0)
+    exchange.get_tickers_batch.return_value = {"BTC/USDT": btc_ticker, "SOL/USDT": sol_ticker}
+    exchange.get_ticker.return_value = sol_ticker
+    exchange.get_free_balance.return_value = 2.5
+    exchange.get_balances.return_value = PortfolioSnapshot(
+        balances=[AssetBalance("SOL", 2.5, 0.0, 2.5, 250.0)],
+        total_usdt=250.0,
+    )
+    exchange.get_open_orders.return_value = []
+    exchange.get_orderbook_summary.return_value = OrderBookSummary(
+        symbol="SOL/USDT",
+        bids=[(99.9, 5.0)],
+        asks=[(100.1, 4.0)],
+        spread_abs=0.2,
+        spread_pct=0.2,
+        bid_volume=5.0,
+        ask_volume=4.0,
+    )
+    ohlcv = []
+    p = 90.0
+    for i in range(61):
+        p += 0.3 if i % 2 == 0 else -0.1
+        ohlcv.append([i * 3600000.0, p - 0.2, p + 0.5, p - 0.5, p, 50.0])
+    exchange.get_ohlcv.return_value = ohlcv
+
+    ai_analyzer = AsyncMock(spec=CloudflareAiAnalyzer)
+    handlers = BotHandlers(settings, exchange, PendingOrderStore(), storage, ai_analyzer)
+
+    # 1. History button + menu:hist view
+    ai_analyzer.chat.return_value = ChatReply(
+        model="@cf/google/gemma-4-26b-a4b-it",
+        reply="You bought 2.5 SOL at $95 ($237.50 total).",
+        suggested_action=SuggestedAction(action_type="history"),
+    )
+    u1, r1 = _make_message_update(100)
+    u1.effective_message.text = "my orders history"
+    await handlers.on_menu_button(u1, SimpleNamespace())
+    hist_cb = r1.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    assert hist_cb == "menu:hist"
+
+    cb_hist, q_hist = _make_callback_update(100, "menu:hist")
+    await handlers.on_callback(cb_hist, SimpleNamespace())
+    assert "Recent Trade History" in q_hist.edit_message_text.call_args.args[0]
+    assert "SOL/USDT" in q_hist.edit_message_text.call_args.args[0]
+
+    # 2. add_sltp preview & confirm creates SlTpRule protecting free SOL
+    ai_analyzer.chat.return_value = ChatReply(
+        model="@cf/google/gemma-4-26b-a4b-it",
+        reply="I prepared a 5% trailing stop for your 2.5 SOL.",
+        suggested_action=SuggestedAction(
+            action_type="add_sltp", symbol="SOL/USDT", trailing_pct=5.0
+        ),
+    )
+    u2, r2 = _make_message_update(100)
+    u2.effective_message.text = "protect my SOL"
+    await handlers.on_menu_button(u2, SimpleNamespace())
+    sl_prev_cb = r2.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    assert sl_prev_cb.startswith("chatact:prev:")
+
+    cb_sp, q_sp = _make_callback_update(100, sl_prev_cb)
+    await handlers.on_callback(cb_sp, SimpleNamespace())
+    sl_ok_cb = q_sp.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    cb_so, q_so = _make_callback_update(100, sl_ok_cb)
+    await handlers.on_callback(cb_so, SimpleNamespace())
+    rules = storage.list_sl_tp(100, active_only=True)
+    assert len(rules) == 1
+    assert rules[0].symbol == "SOL/USDT"
+    assert rules[0].trailing_pct == 5.0
+    assert rules[0].amount == 2.5
+    assert "Safety Rule" in q_so.edit_message_text.call_args.args[0]
+
+    # 3. toggle_strat & toggle_pause preview & confirm
+    ai_analyzer.chat.return_value = ChatReply(
+        model="@cf/google/gemma-4-26b-a4b-it",
+        reply=f"Tap below to turn off strategy #{strat.id}.",
+        suggested_action=SuggestedAction(action_type="toggle_strat", strategy_id=strat.id),
+    )
+    u3, r3 = _make_message_update(100)
+    u3.effective_message.text = f"turn off strategy {strat.id}"
+    await handlers.on_menu_button(u3, SimpleNamespace())
+    ts_prev = r3.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    cb_tsp, q_tsp = _make_callback_update(100, ts_prev)
+    await handlers.on_callback(cb_tsp, SimpleNamespace())
+    ts_ok = q_tsp.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    cb_tso, _ = _make_callback_update(100, ts_ok)
+    await handlers.on_callback(cb_tso, SimpleNamespace())
+    assert storage.list_strategies(100)[0].enabled is False
+
+    ai_analyzer.chat.return_value = ChatReply(
+        model="@cf/google/gemma-4-26b-a4b-it",
+        reply="Tap below to pause all automated trading.",
+        suggested_action=SuggestedAction(action_type="toggle_pause", paused=True),
+    )
+    u4, r4 = _make_message_update(100)
+    u4.effective_message.text = "pause all bots"
+    await handlers.on_menu_button(u4, SimpleNamespace())
+    tp_prev = r4.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    cb_tpp, q_tpp = _make_callback_update(100, tp_prev)
+    await handlers.on_callback(cb_tpp, SimpleNamespace())
+    tp_ok = q_tpp.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    cb_tpo, _ = _make_callback_update(100, tp_ok)
+    await handlers.on_callback(cb_tpo, SimpleNamespace())
+    assert storage.is_trading_paused() is True
+    storage.close()

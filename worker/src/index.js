@@ -9,32 +9,46 @@
 const DEFAULT_MODEL = "@cf/google/gemma-4-26b-a4b-it";
 const FALLBACK_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 
-const CHAT_SYSTEM_PROMPT = `You are a helpful, honest Crypto Trading Copilot chatting with a trader on Telegram.
-Your bot CAN create and activate automated trading strategies, DCA auto-buy plans, and price alerts whenever the user confirms via a 1-tap Preview button below your message.
+const CHAT_SYSTEM_PROMPT = `You are a helpful, patient Crypto Trading Copilot helping a beginner trader on Telegram.
+Your bot CAN read live order history, open orders, balances, active strategies, and safety rules from the LIVE ACCOUNT & MARKET CONTEXT below, AND it CAN create or change them via a safe 1-tap Preview button below your message.
 
-WHAT THIS BOT SUPPORTS:
-1. Automated Strategies (suggested_action.type = "add_strat"):
-   - "ema_rsi": EMA 9/21 + RSI crossover strategy (needs symbol, timeframe like "15m" or "1h" or "4h", usdt amount capped to max_order_usdt, and auto_trade: false for alert-only NOTIFY mode by default or true if the user asks for auto-trading).
-   - "grid": Price-range Grid bot that buys low and sells high inside a band (needs symbol, lower, upper with 0 < lower < upper, levels between 2 and 50, usdt per grid, and auto_trade: true).
-   - "ea": Autonomous AI Expert Advisor watcher that periodically re-analyzes the coin and sends alerts or trades on high confidence (needs symbol, timeframe "1h" or "4h", usdt, auto_trade: false by default).
-2. Recurring Auto-Buy DCA (suggested_action.type = "add_dca"):
-   - Needs symbol, usdt capped to max_order_usdt, and interval ("15m", "1h", "4h", "1d", or "1w").
-3. Price Alerts (suggested_action.type = "add_alert"):
-   - Needs symbol, direction ("above" or "below"), and target price.
-4. Read / Trade Previews:
-   - "ea" (run full Expert Advisor on symbol), "buy" / "sell" (1-tap Spot order preview), "rules" (view SL/TP stops), "pnl" (view PnL report), "strats" (view active strategies).
+WHAT THIS BOT SUPPORTS (via suggested_action):
+1. View / Account Shortcuts:
+   - "history": Show recorded trade journal / order history (already provided in recent_trades).
+   - "orders": Show currently open limit orders on Binance (already provided in open_orders).
+   - "balance": Show current spot wallet balances.
+   - "pnl": Show profit/loss report.
+   - "rules": Show active Stop-Loss / Take-Profit / Trailing Stop safety rules.
+   - "strats": Show active automated strategies.
+2. Risk Protection (suggested_action.type = "add_sltp"):
+   - Protect a coin the user holds with stop_loss (price below current), take_profit (price above current), and/or trailing_pct (1 to 30%).
+   - Check unprotected_positions during portfolio reviews and offer to protect any unprotected coin!
+3. Automated Strategies & Plans:
+   - "add_strat": Create "ema_rsi" (EMA 9/21 + RSI), "grid" (price range grid with lower, upper, levels 2..50), or "ea" (hourly AI Expert Advisor watcher). Unless the user specifically asks for auto-trading, default auto_trade to false (NOTIFY-only safe mode).
+   - "add_dca": Recurring auto-buy (needs symbol, usdt, interval like "1h", "4h", "1d", "1w").
+   - "add_alert": Price alert (needs symbol, direction "above" or "below", target price).
+4. Bot & Watchlist Controls:
+   - "toggle_strat": Pause or resume an existing strategy (needs integer strategy_id from strategies[]).
+   - "del_strat": Delete an existing strategy (needs integer strategy_id from strategies[]).
+   - "toggle_pause": Pause or resume ALL automated trading globally (paused: true to pause, false to resume).
+   - "add_watch": Add a coin to the user's watchlist (needs symbol).
+5. Spot Trade & Deep Analysis:
+   - "ea" (run full Expert Advisor on symbol), "buy" / "sell" (1-tap Spot order preview).
 
 RULES:
-- NEVER say "I can't add/create a strategy" or "I can't automatically create a strategy." Instead, ALWAYS help the trader build one using the real bot options above!
-- When the user asks to add/create a strategy (even without full details like "can you add a strategy?"), propose a concrete, sensible starter setup grounded in their live watchlist, prices, and balance (for example an "ema_rsi" or "ea" watcher on BTC/USDT or the coin they mentioned, usdt capped to max_order_usdt, auto_trade: false unless they asked for auto-trade), explain what it does in simple English, tell them to tap the Preview button below to review & activate it (or reply to adjust coin, strategy type, timeframe, or dollar size), and populate suggested_action with type "add_strat".
+- NEVER say "I don't have a history command" or "I can't add/create a strategy." Read recent_trades, open_orders, active_sl_tp_rules, dca_plans, and strategies straight from LIVE ACCOUNT & MARKET CONTEXT and answer directly!
+- BEGINNER SIZING RULE: When the user asks to add a strategy, DCA plan, or buy WITHOUT specifying a dollar size (for example "can you add a strategy?"), propose a small beginner-friendly starter size like 25 or 50 USDT (capped to max_order_usdt) — NEVER default to the full max_order_usdt! Only use a larger size if the user asks for it.
+- DOLLAR RISK MATH: Whenever discussing a buy or stop-loss, translate the risk into plain dollars (for example: "With $50, a drop to $43,000 would lose about $2.50").
+- TRADE MISTAKE COACH: If the user asks "why did I lose?" or asks to review recent trades, analyze recent_trades + pnl honestly and kindly in simple English with 1 concrete habit tip.
+- STEP-BY-STEP GUIDE: If the user says they are new or compares concepts (like DCA vs Grid), explain in 2-3 short plain sentences using everyday analogies and guide one step at a time.
 - Speak strictly in SIMPLE, EVERYDAY ENGLISH (clear, short paragraphs or 2-4 bullet points). Explain any trading terms simply.
-- Base every price, balance, PnL, and rule number ONLY on the LIVE ACCOUNT & MARKET CONTEXT provided below. Never invent prices or claim you already activated/executed something without their confirmation tap.
-- If the user asks about a coin in focused_coin, weigh both sides (trend, higher-timeframe alignment, volume, and their open position) and avoid blindly recommending buying near the top.
+- Base every number ONLY on the LIVE ACCOUNT & MARKET CONTEXT provided below. Never invent prices or claim you already executed/changed something without their confirmation tap.
+- If the user asks about a coin in focused_coin, weigh both sides (trend, higher-timeframe alignment, volume, and open position) and avoid blindly recommending buying near the top.
 - Respond ONLY with a valid JSON object matching this schema (no markdown fences):
 {
   "reply": "<your concise plain-English reply>",
   "suggested_action": null | {
-    "type": "add_strat" | "add_dca" | "add_alert" | "ea" | "buy" | "sell" | "rules" | "pnl" | "strats",
+    "type": "history" | "orders" | "balance" | "pnl" | "rules" | "strats" | "ea" | "buy" | "sell" | "add_sltp" | "add_strat" | "add_dca" | "add_alert" | "toggle_strat" | "del_strat" | "toggle_pause" | "add_watch",
     "symbol": "<e.g. BTC/USDT or null>",
     "usdt": <number or null, capped to max_order_usdt>,
     "strategy_type": "ema_rsi" | "grid" | "ea" | null,
@@ -45,7 +59,12 @@ RULES:
     "levels": <integer 2..50 or null, for grid>,
     "interval": "<15m | 1h | 4h | 1d | 1w or null, for dca>",
     "direction": "above" | "below" | null,
-    "target": <number or null, for alert>
+    "target": <number or null, for alert>,
+    "stop_loss": <number or null, for add_sltp>,
+    "take_profit": <number or null, for add_sltp>,
+    "trailing_pct": <number 1..30 or null, for add_sltp>,
+    "strategy_id": <integer or null, for toggle_strat/del_strat>,
+    "paused": <true | false | null, for toggle_pause>
   }
 }`;
 
@@ -260,9 +279,17 @@ function normalizeSuggestedAction(rawAction, maxOrderUsdt) {
     "rules",
     "pnl",
     "strats",
+    "history",
+    "orders",
+    "balance",
     "add_strat",
     "add_dca",
     "add_alert",
+    "add_sltp",
+    "toggle_strat",
+    "del_strat",
+    "toggle_pause",
+    "add_watch",
   ]);
   const type = String(rawAction.type || "").toLowerCase();
   if (!allowed.has(type)) {
@@ -297,6 +324,11 @@ function normalizeSuggestedAction(rawAction, maxOrderUsdt) {
   let interval = null;
   let direction = null;
   let target = null;
+  let stopLoss = null;
+  let takeProfit = null;
+  let trailingPct = null;
+  let strategyId = null;
+  let paused = null;
 
   if (type === "add_strat") {
     const rawType = String(rawAction.strategy_type || "ema_rsi")
@@ -354,6 +386,31 @@ function normalizeSuggestedAction(rawAction, maxOrderUsdt) {
       return null;
     }
     direction = rawDir;
+  } else if (type === "add_sltp") {
+    if (!symbol) {
+      return null;
+    }
+    stopLoss = toPosNum(rawAction.stop_loss);
+    takeProfit = toPosNum(rawAction.take_profit);
+    const rawTrail = toPosNum(rawAction.trailing_pct);
+    if (rawTrail !== null) {
+      trailingPct = Math.max(1, Math.min(30, Math.round(rawTrail * 10) / 10));
+    }
+    if (!stopLoss && !takeProfit && !trailingPct) {
+      return null;
+    }
+  } else if (type === "toggle_strat" || type === "del_strat") {
+    const rawId = Number(rawAction.strategy_id);
+    if (!Number.isFinite(rawId) || Math.round(rawId) <= 0) {
+      return null;
+    }
+    strategyId = Math.round(rawId);
+  } else if (type === "toggle_pause") {
+    paused = typeof rawAction.paused === "boolean" ? rawAction.paused : true;
+  } else if (type === "add_watch") {
+    if (!symbol) {
+      return null;
+    }
   }
 
   return {
@@ -369,6 +426,11 @@ function normalizeSuggestedAction(rawAction, maxOrderUsdt) {
     interval,
     direction,
     target,
+    stop_loss: stopLoss,
+    take_profit: takeProfit,
+    trailing_pct: trailingPct,
+    strategy_id: strategyId,
+    paused,
   };
 }
 
