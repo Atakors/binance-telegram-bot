@@ -163,6 +163,7 @@ def build_application(settings: Settings) -> Application:
         for server in health_server_holder:
             server.close()
             await server.wait_closed()
+        await handlers.shutdown()
         await state_sync.stop_and_flush()
         await ai_analyzer.close()
         await exchange.close()

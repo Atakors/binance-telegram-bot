@@ -1091,3 +1091,74 @@ async def test_bot_store_and_new_strategy_commands() -> None:
     for st in ("bb_bounce", "breakout", "macd", "tp_ladder"):
         assert st in types
     storage.close()
+
+
+async def test_markets_live_auto_refresh_and_open_actual_prices() -> None:
+    import asyncio
+
+    settings = Settings(
+        _env_file=None,
+        ALLOWED_USER_IDS="100",
+        BINANCE_API_KEY="k",
+        BINANCE_API_SECRET="s",
+        MAX_ORDER_USDT=500.0,
+    )
+    storage = BotStorage(":memory:")
+    exchange = AsyncMock(spec=BinanceService)
+    exchange.normalize_symbol.return_value = "BTC/USDT"
+    exchange.get_free_balance.return_value = 1.0
+
+    ticks = [
+        TickerInfo("BTC/USDT", 45500.0, 45495.0, 45505.0, 3.4, 46000.0, 43500.0, 900000.0, open_price=44000.0),
+        TickerInfo("BTC/USDT", 45620.0, 45615.0, 45625.0, 3.68, 46000.0, 43500.0, 910000.0, open_price=44000.0),
+        TickerInfo("BTC/USDT", 45750.0, 45745.0, 45755.0, 3.98, 46000.0, 43500.0, 920000.0, open_price=44000.0),
+    ]
+    call_idx = {"n": 0}
+
+    def _next_batch(syms: list[str]) -> dict[str, TickerInfo]:
+        del syms
+        idx = min(call_idx["n"], len(ticks) - 1)
+        call_idx["n"] += 1
+        return {"BTC/USDT": ticks[idx]}
+
+    exchange.get_tickers_batch.side_effect = _next_batch
+    exchange.get_ticker.return_value = ticks[0]
+
+    handlers = BotHandlers(settings, exchange, PendingOrderStore(), storage)
+    handlers._live_refresh_interval = 0.02
+    handlers._live_refresh_max_seconds = 1.0
+
+    # 1. Open Coin Card -> displays both Open & Actual prices
+    cb_coin, q_coin = _make_callback_update(100, "menu:coin:BTCUSDT")
+    await handlers.on_callback(cb_coin, SimpleNamespace())
+    coin_text = q_coin.edit_message_text.call_args.args[0]
+    assert "Open:" in coin_text and "$44,000" in coin_text
+    assert "Actual:" in coin_text and "$45,500" in coin_text
+
+    # 2. Tap Markets & Charts (`sub:markets`) with a bot & message -> starts 5s live refresh
+    bot = SimpleNamespace(edit_message_text=AsyncMock())
+    cb_mkt, q_mkt = _make_callback_update(100, "sub:markets")
+    q_mkt.message = SimpleNamespace(chat_id=100, message_id=999)
+    await handlers.on_callback(cb_mkt, SimpleNamespace(bot=bot))
+
+    init_text = q_mkt.edit_message_text.call_args.args[0]
+    assert "LIVE (5s)" in init_text
+    assert "Open:" in init_text and "$44,000" in init_text
+    assert "Actual:" in init_text and "$45,500" in init_text
+
+    await asyncio.sleep(0.08)
+    assert bot.edit_message_text.await_count >= 2
+    latest_text = bot.edit_message_text.call_args.kwargs["text"]
+    assert "$45,750" in latest_text
+
+    # 3. Stop Live cancels background loop immediately and shows Resume button
+    cb_stop, q_stop = _make_callback_update(100, "sub:markets_stop")
+    await handlers.on_callback(cb_stop, SimpleNamespace(bot=bot))
+    count_after_stop = bot.edit_message_text.await_count
+    stop_text = q_stop.edit_message_text.call_args.args[0]
+    assert "LIVE (5s)" not in stop_text
+    await asyncio.sleep(0.05)
+    assert bot.edit_message_text.await_count == count_after_stop
+
+    await handlers.shutdown()
+    storage.close()

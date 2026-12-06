@@ -486,7 +486,8 @@ def format_coin_card(
     return (
         f"🪙 <b>{esc(ticker.symbol)} Quick Trade</b>\n"
         "━━━━━━━━━━━━━━━\n"
-        f"Last: <code>{esc(fmt_num(ticker.last))}</code> ({esc(pct)})\n"
+        f"Open: <code>${esc(fmt_num(ticker.open_price))}</code> | "
+        f"Actual: <code>${esc(fmt_num(ticker.last))}</code> ({esc(pct)})\n"
         f"Bid / Ask: <code>{esc(fmt_num(ticker.bid))}</code> / <code>{esc(fmt_num(ticker.ask))}</code>"
         f"{range_line}\n\n"
         f"Free <b>{esc(base_asset)}</b>: <code>{esc(fmt_num(free_base))}</code>\n"
@@ -525,10 +526,15 @@ def format_main_menu(
     return "\n".join(lines)
 
 
-def format_markets_submenu(tickers: dict[str, TickerInfo]) -> str:
-    """Format the Markets & Charts sub-menu with 24h range bars."""
+def format_markets_submenu(
+    tickers: dict[str, TickerInfo],
+    live_refresh: bool = False,
+    updated_str: str | None = None,
+) -> str:
+    """Format the Markets & Charts sub-menu with Opening Price, Actual Price, and 24h gauge."""
+    live_badge = "  🔴 <b>LIVE (5s)</b>" if live_refresh else ""
     lines = [
-        "📊 <b>Markets &amp; Charts</b>",
+        f"📊 <b>Markets &amp; Charts</b>{live_badge}",
         "━━━━━━━━━━━━━━━",
     ]
     if not tickers:
@@ -541,10 +547,14 @@ def format_markets_submenu(tickers: dict[str, TickerInfo]) -> str:
             if t.low is not None and t.high is not None and t.high > t.low:
                 pos = (t.last - t.low) / (t.high - t.low) * 100.0
                 bar = f"  [{render_bar(pos, width=6, fill='▓', empty='░')}]"
+            open_val = f"${fmt_num(t.open_price)}" if t.open_price is not None else "—"
+            actual_val = f"${fmt_num(t.last)}"
             lines.append(
-                f"{icon} <b>{esc(sym)}</b>: <code>${esc(fmt_num(t.last))}</code> ({esc(pct)}){bar}"
+                f"{icon} <b>{esc(sym)}</b> ({esc(pct)}){bar}\n"
+                f"   Open: <code>{esc(open_val)}</code>  →  Actual: <code>{esc(actual_val)}</code>"
             )
-    lines.append("\n<i>Tap a coin below for charts, order book, or AI advice:</i>")
+    footer_ts = f"Updated {esc(updated_str)} • " if updated_str else ""
+    lines.append(f"\n<i>{footer_ts}Tap a coin below for charts, order book, or AI advice:</i>")
     return "\n".join(lines)
 
 

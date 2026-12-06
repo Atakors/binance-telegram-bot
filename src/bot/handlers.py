@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import secrets
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from telegram import (
@@ -17,7 +19,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction, ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, RetryAfter
 from telegram.ext import ContextTypes
 
 from bot.ai_analyzer import (
@@ -225,6 +227,9 @@ class BotHandlers:
         self._pending_ea_plans: dict[str, _PendingEaPlan] = {}
         self._pending_chat_actions: dict[str, _PendingChatAction] = {}
         self._awaiting_custom_amount: dict[int, _PendingCustomInput] = {}
+        self._live_market_tasks: dict[int, asyncio.Task[None]] = {}
+        self._live_refresh_interval: float = 5.0
+        self._live_refresh_max_seconds: float = 300.0
 
     async def _require_auth(self, update: Update) -> bool:
         user = update.effective_user
@@ -254,13 +259,95 @@ class BotHandlers:
         update: Update,
         text: str,
         reply_markup: InlineKeyboardMarkup | ReplyKeyboardMarkup | None = None,
-    ) -> None:
+    ) -> Any:
         if update.effective_message is not None:
-            await update.effective_message.reply_text(
+            return await update.effective_message.reply_text(
                 text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
             )
+        return None
+
+    def _stop_live_refresh(self, user_id: int) -> None:
+        """Cancel any active live Markets auto-refresh task for this user."""
+        task = self._live_market_tasks.pop(user_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def shutdown(self) -> None:
+        """Cancel and await all active live auto-refresh tasks on bot shutdown."""
+        tasks = list(self._live_market_tasks.values())
+        self._live_market_tasks.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    def _start_live_markets(
+        self,
+        bot: Any,
+        chat_id: int | None,
+        message_id: int | None,
+        user_id: int,
+    ) -> None:
+        """Start a 5-second live price auto-refresh loop for a Markets message."""
+        self._stop_live_refresh(user_id)
+        if bot is None or chat_id is None or message_id is None:
+            return
+        self._live_market_tasks[user_id] = asyncio.create_task(
+            self._live_markets_loop(bot, chat_id, message_id, user_id),
+            name=f"live-markets-{user_id}",
+        )
+
+    async def _live_markets_loop(
+        self, bot: Any, chat_id: int, message_id: int, user_id: int
+    ) -> None:
+        current_task = asyncio.current_task()
+        deadline = time.monotonic() + self._live_refresh_max_seconds
+        try:
+            while time.monotonic() < deadline:
+                await asyncio.sleep(self._live_refresh_interval)
+                try:
+                    text, markup = await self._build_markets_submenu(
+                        user_id, live_refresh=True
+                    )
+                    await bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        text=text,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=markup,
+                    )
+                except RetryAfter as exc:
+                    await asyncio.sleep(float(exc.retry_after))
+                except BadRequest as exc:
+                    if "message is not modified" in str(exc).lower():
+                        continue
+                    break
+                except ExchangeError as exc:
+                    logger.debug("Live markets ticker error for user %s: %s", user_id, exc)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug("Live markets edit error for user %s: %s", user_id, exc)
+
+            # Timeout reached cleanly: switch footer badge & button to paused state
+            with contextlib.suppress(Exception):
+                text, markup = await self._build_markets_submenu(
+                    user_id, live_refresh=False
+                )
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                )
+        finally:
+            if self._live_market_tasks.get(user_id) is current_task:
+                self._live_market_tasks.pop(user_id, None)
 
     @staticmethod
     async def _safe_edit(
@@ -741,18 +828,30 @@ class BotHandlers:
         return rows
 
     async def _build_markets_submenu(
-        self, user_id: int
+        self, user_id: int, live_refresh: bool = False
     ) -> tuple[str, InlineKeyboardMarkup]:
         watchlist = self._storage.get_watchlist(user_id)
         tickers = await self._exchange.get_tickers_batch(watchlist)
-        text = format_markets_submenu(tickers)
-        rows = self._coin_grid_rows(watchlist, "sub:coin", icon="🪙")
-        rows.append(
-            [
-                InlineKeyboardButton("🔄 Refresh", callback_data="sub:markets"),
-                InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home"),
-            ]
+        updated_str = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+        text = format_markets_submenu(
+            tickers, live_refresh=live_refresh, updated_str=updated_str
         )
+        rows = self._coin_grid_rows(watchlist, "sub:coin", icon="🪙")
+        if live_refresh:
+            rows.append(
+                [
+                    InlineKeyboardButton("⏸ Stop Live", callback_data="sub:markets_stop"),
+                    InlineKeyboardButton("🔄 Refresh", callback_data="sub:markets"),
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    InlineKeyboardButton("▶️ Live 5s", callback_data="sub:markets"),
+                    InlineKeyboardButton("🔄 Refresh", callback_data="sub:markets_once"),
+                ]
+            )
+        rows.append([InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home")])
         return text, InlineKeyboardMarkup(rows)
 
     async def _build_trade_submenu(
@@ -1524,6 +1623,7 @@ class BotHandlers:
         }
         if label in menu_labels:
             self._awaiting_custom_amount.pop(user.id, None)
+            self._stop_live_refresh(user.id)
         else:
             pending_in = self._awaiting_custom_amount.get(user.id)
             if pending_in is not None:
@@ -1545,8 +1645,14 @@ class BotHandlers:
             text, markup = self._build_ea_submenu(user.id)
             await self._reply(update, text, reply_markup=markup)
         elif label == "📊 Markets & Charts":
-            text, markup = await self._build_markets_submenu(user.id)
-            await self._reply(update, text, reply_markup=markup)
+            text, markup = await self._build_markets_submenu(user.id, live_refresh=True)
+            sent = await self._reply(update, text, reply_markup=markup)
+            self._start_live_markets(
+                getattr(context, "bot", None),
+                getattr(sent, "chat_id", None),
+                getattr(sent, "message_id", None),
+                user.id,
+            )
         elif label == "💱 Quick Trade":
             text, markup = await self._build_trade_submenu(user.id)
             await self._reply(update, text, reply_markup=markup)
@@ -2505,6 +2611,7 @@ class BotHandlers:
             await self._safe_edit(query, "⛔ Unauthorized.")
             return
 
+        self._stop_live_refresh(user.id)
         data = query.data or ""
         parts = data.split(":", 2)
         action = parts[0]
@@ -2551,7 +2658,7 @@ class BotHandlers:
             return
 
         if action == "sub":
-            await self._cb_sub(query, user.id, parts)
+            await self._cb_sub(query, context, user.id, parts)
             return
 
         if action == "chat":
@@ -2959,7 +3066,13 @@ class BotHandlers:
         except (ExchangeError, AiAnalyzerError, ValueError) as exc:
             await self._safe_edit(query, f"❌ {esc(exc)}")
 
-    async def _cb_sub(self, query, user_id: int, parts: list[str]) -> None:
+    async def _cb_sub(
+        self,
+        query,
+        context: ContextTypes.DEFAULT_TYPE,
+        user_id: int,
+        parts: list[str],
+    ) -> None:
         view = parts[1] if len(parts) > 1 else "home"
         back_home = InlineKeyboardMarkup(
             [[InlineKeyboardButton("⬅️ Main Menu", callback_data="sub:home")]]
@@ -2975,7 +3088,18 @@ class BotHandlers:
             await self._safe_edit(query, text, reply_markup=markup)
             return
         if view == "markets":
-            text, markup = await self._build_markets_submenu(user_id)
+            text, markup = await self._build_markets_submenu(user_id, live_refresh=True)
+            await self._safe_edit(query, text, reply_markup=markup)
+            msg = getattr(query, "message", None)
+            self._start_live_markets(
+                getattr(context, "bot", None),
+                getattr(msg, "chat_id", None),
+                getattr(msg, "message_id", None),
+                user_id,
+            )
+            return
+        if view in ("markets_stop", "markets_once"):
+            text, markup = await self._build_markets_submenu(user_id, live_refresh=False)
             await self._safe_edit(query, text, reply_markup=markup)
             return
         if view == "trade":

@@ -33,6 +33,19 @@ class TickerInfo:
     high: float | None
     low: float | None
     quote_volume: float | None
+    open_price: float | None = None
+
+
+def _extract_open_price(
+    data: dict[str, Any], last: float, pct: float | None
+) -> float | None:
+    """Read 24h open price from ticker data, or derive it from last and 24h % change."""
+    opened = _to_float(data.get("open"))
+    if opened is not None and opened > 0:
+        return opened
+    if last > 0 and pct is not None and pct > -99.0:
+        return last / (1.0 + pct / 100.0)
+    return None
 
 
 @dataclass(frozen=True)
@@ -223,15 +236,17 @@ class BinanceService:
         if last is None:
             last = _to_float(data.get("close")) or 0.0
 
+        pct = _to_float(data.get("percentage"))
         return TickerInfo(
             symbol=symbol,
             last=last,
             bid=_to_float(data.get("bid")),
             ask=_to_float(data.get("ask")),
-            percentage=_to_float(data.get("percentage")),
+            percentage=pct,
             high=_to_float(data.get("high")),
             low=_to_float(data.get("low")),
             quote_volume=_to_float(data.get("quoteVolume")),
+            open_price=_extract_open_price(data, last, pct),
         )
 
     async def get_balances(self) -> PortfolioSnapshot:
@@ -625,15 +640,17 @@ class BinanceService:
                     last = _to_float(data.get("last"))
                     if last is None:
                         last = _to_float(data.get("close")) or 0.0
+                    pct = _to_float(data.get("percentage"))
                     result[sym] = TickerInfo(
                         symbol=sym,
                         last=last,
                         bid=_to_float(data.get("bid")),
                         ask=_to_float(data.get("ask")),
-                        percentage=_to_float(data.get("percentage")),
+                        percentage=pct,
                         high=_to_float(data.get("high")),
                         low=_to_float(data.get("low")),
                         quote_volume=_to_float(data.get("quoteVolume")),
+                        open_price=_extract_open_price(data, last, pct),
                     )
         except Exception:
             logger.debug("Batch fetch_tickers failed", exc_info=True)
