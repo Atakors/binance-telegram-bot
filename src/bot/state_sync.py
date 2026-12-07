@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -136,16 +137,21 @@ class CloudStateSync:
         self,
         settings: Settings,
         storage: BotStorage,
-        interval_seconds: float = 5.0,
+        interval_seconds: float = 60.0,
+        min_upload_interval_seconds: float = 180.0,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self._settings = settings
         self._storage = storage
         self._interval = max(1.0, float(interval_seconds))
+        self._min_upload_interval = max(0.0, float(min_upload_interval_seconds))
         self._client = client
         self._owns_client = client is None
-        self._last_synced_changes: int = storage.total_changes
+        self._last_synced_changes: int = storage.durable_changes
         self._last_sha256: str = ""
+        self._last_upload_monotonic: float = 0.0
+        self._backoff_until: float = 0.0
+        self._consecutive_failures: int = 0
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
 
@@ -161,16 +167,46 @@ class CloudStateSync:
             self._client = httpx.AsyncClient(timeout=15.0)
         return self._client
 
+    def _schedule_backoff(self) -> float:
+        """Compute and record exponential backoff duration (60s..1800s)."""
+        self._consecutive_failures += 1
+        delay = min(1800.0, 60.0 * (2 ** min(self._consecutive_failures - 1, 5)))
+        self._backoff_until = time.monotonic() + delay
+        return delay
+
+    @staticmethod
+    def _parse_retry_after(resp: httpx.Response, default_seconds: float = 1800.0) -> float:
+        raw_hdr = (resp.headers.get("retry-after") or "").strip()
+        if raw_hdr:
+            try:
+                return max(1.0, float(raw_hdr))
+            except ValueError:
+                pass
+        try:
+            data = resp.json()
+            if isinstance(data, dict) and data.get("retry_after_seconds") is not None:
+                return max(1.0, float(data["retry_after_seconds"]))
+        except Exception:
+            pass
+        return default_seconds
+
     async def sync_now(self, force: bool = False) -> bool:
-        """Upload a fresh SQLite snapshot if changes occurred (or force=True)."""
+        """Upload a fresh SQLite snapshot if durable changes occurred (or force=True)."""
         if not self.is_enabled:
             return False
 
-        current_changes = self._storage.total_changes
-        if not force and current_changes == self._last_synced_changes:
-            return False
-        if not force and current_changes == 0:
-            return False
+        current_changes = self._storage.durable_changes
+        now = time.monotonic()
+        if not force:
+            if current_changes == self._last_synced_changes or current_changes == 0:
+                return False
+            if now < self._backoff_until:
+                return False
+            if (
+                self._last_upload_monotonic > 0.0
+                and (now - self._last_upload_monotonic) < self._min_upload_interval
+            ):
+                return False
 
         try:
             raw_db = self._storage.snapshot_bytes()
@@ -192,17 +228,49 @@ class CloudStateSync:
                 headers=_auth_headers(self._settings),
                 json=payload,
             )
-            if resp.status_code != 200:
+            if resp.status_code == 429 or (
+                resp.status_code != 200
+                and any(tok in resp.text.lower() for tok in ("limit exceeded", "quota"))
+            ):
+                retry_after = self._parse_retry_after(resp, default_seconds=1800.0)
+                self._consecutive_failures += 1
+                self._backoff_until = time.monotonic() + retry_after
                 logger.warning(
-                    "Cloud state backup failed with HTTP %s: %s",
-                    resp.status_code,
-                    resp.text[:200],
+                    "Cloud state backup paused for %ds (Cloudflare KV daily write quota reached; resets at 00:00 UTC). Local SQLite continues normally.",
+                    int(round(retry_after)),
                 )
                 return False
+
+            if resp.status_code != 200:
+                delay = self._schedule_backoff()
+                raw_snippet = resp.text.strip()
+                lowered = raw_snippet.lower()
+                snippet = (
+                    "HTML error page"
+                    if lowered.startswith("<!doctype") or lowered.startswith("<html")
+                    else raw_snippet[:200]
+                )
+                logger.warning(
+                    "Cloud state backup failed with HTTP %s: %s (retrying in %ds)",
+                    resp.status_code,
+                    snippet,
+                    int(round(delay)),
+                )
+                return False
+
             body = resp.json()
             if not body.get("ok"):
-                logger.warning("Cloud state backup rejected: %s", body)
+                delay = self._schedule_backoff()
+                logger.warning(
+                    "Cloud state backup rejected: %s (retrying in %ds)",
+                    body,
+                    int(round(delay)),
+                )
                 return False
+
+            self._consecutive_failures = 0
+            self._backoff_until = 0.0
+            self._last_upload_monotonic = time.monotonic()
             self._last_synced_changes = current_changes
             self._last_sha256 = str(payload["sha256"])
             logger.debug(
@@ -212,7 +280,12 @@ class CloudStateSync:
             )
             return True
         except (httpx.HTTPError, ValueError) as exc:
-            logger.warning("Cloud state backup error (will retry): %s", exc)
+            delay = self._schedule_backoff()
+            logger.warning(
+                "Cloud state backup error (retrying in %ds): %s",
+                int(round(delay)),
+                exc,
+            )
             return False
 
     def start(self) -> None:
@@ -246,7 +319,7 @@ class CloudStateSync:
                 logger.exception("Cloud state sync loop exited with error")
             self._task = None
 
-        if self._storage.total_changes > self._last_synced_changes:
+        if self._storage.durable_changes > self._last_synced_changes:
             await self.sync_now(force=True)
 
         if self._owns_client and self._client is not None:

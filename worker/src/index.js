@@ -124,14 +124,32 @@ Respond ONLY with a single valid JSON object (no markdown fences, no extra prose
   }
 }`;
 
-function jsonResponse(payload, status = 200) {
+function jsonResponse(payload, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(payload), {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
+      ...extraHeaders,
     },
   });
+}
+
+function kvErrorResponse(err) {
+  const msg = String(err || "Unknown KV error");
+  const lower = msg.toLowerCase();
+  if (lower.includes("limit exceeded") || lower.includes("quota") || lower.includes("429")) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: "KV daily write limit exceeded",
+        retry_after_seconds: 1800,
+      },
+      429,
+      { "retry-after": "1800" }
+    );
+  }
+  return jsonResponse({ ok: false, error: `State storage error: ${msg}` }, 502);
 }
 
 async function verifyBearer(request, expectedToken) {
@@ -744,7 +762,12 @@ export default {
         );
       }
       const { mode, key } = resolveStateKey(url);
-      const raw = await env.STATE_KV.get(key, "text");
+      let raw;
+      try {
+        raw = await env.STATE_KV.get(key, "text");
+      } catch (err) {
+        return kvErrorResponse(err);
+      }
       if (!raw) {
         return jsonResponse({ ok: true, exists: false, mode });
       }
@@ -799,7 +822,11 @@ export default {
         size_bytes: sizeBytes,
         updated_at: Date.now(),
       };
-      await env.STATE_KV.put(key, JSON.stringify(stored));
+      try {
+        await env.STATE_KV.put(key, JSON.stringify(stored));
+      } catch (err) {
+        return kvErrorResponse(err);
+      }
       return jsonResponse({
         ok: true,
         mode,

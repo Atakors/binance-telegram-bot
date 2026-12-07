@@ -9,6 +9,12 @@
   "vars": {
     "AI_MODEL": "@cf/google/gemma-4-26b-a4b-it"
   },
+  "kv_namespaces": [
+    {
+      "binding": "STATE_KV",
+      "id": "a12242555ec8437cb49f57346640ea0b"
+    }
+  ],
   "observability": {
     "enabled": true,
     "logs": {

@@ -141,6 +141,7 @@ class BotStorage:
         self._conn.row_factory = sqlite3.Row
         if db_path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
+        self._heartbeat_changes: int = 0
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -600,6 +601,7 @@ class BotStorage:
     ) -> None:
         updates: list[str] = []
         values: list[object] = []
+        params_changed = False
         if last_signal is not None:
             updates.append("last_signal = ?")
             values.append(last_signal)
@@ -607,15 +609,26 @@ class BotStorage:
             updates.append("last_checked_ts = ?")
             values.append(last_checked_ts)
         if params is not None:
-            updates.append("params_json = ?")
-            values.append(json.dumps(params))
+            new_params_json = json.dumps(params)
+            row = self._conn.execute(
+                "SELECT params_json FROM strategies WHERE id = ?", (strat_id,)
+            ).fetchone()
+            existing_params_json = row["params_json"] if row is not None else None
+            if new_params_json != existing_params_json:
+                updates.append("params_json = ?")
+                values.append(new_params_json)
+                params_changed = True
         if not updates:
             return
+        is_heartbeat_only = last_signal is None and not params_changed
+        before = self._conn.total_changes
         values.append(strat_id)
         self._conn.execute(
             f"UPDATE strategies SET {', '.join(updates)} WHERE id = ?", values
         )
         self._conn.commit()
+        if is_heartbeat_only:
+            self._heartbeat_changes += max(0, int(self._conn.total_changes) - before)
 
     @staticmethod
     def _row_to_strategy(row: sqlite3.Row) -> StrategyConfig:
@@ -953,6 +966,11 @@ class BotStorage:
     def total_changes(self) -> int:
         """Total DML row changes recorded on this SQLite connection."""
         return int(self._conn.total_changes)
+
+    @property
+    def durable_changes(self) -> int:
+        """DML row changes excluding routine polling heartbeat timestamp updates."""
+        return max(0, int(self._conn.total_changes) - self._heartbeat_changes)
 
     def snapshot_bytes(self) -> bytes:
         """Return a consistent, self-contained SQLite file snapshot (WAL-safe)."""

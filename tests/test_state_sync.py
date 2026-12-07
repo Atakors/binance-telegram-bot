@@ -121,3 +121,84 @@ async def test_cloud_state_sync_and_restore_mock_transport(tmp_path: Path) -> No
         store2.close()
 
     assert all(auth == "Bearer sync-secret" for auth in seen_auth)
+
+
+async def test_heartbeat_writes_ignored_and_quota_backoff_honored(tmp_path: Path) -> None:
+    db_file = tmp_path / "sync_guard.db"
+    store = BotStorage(str(db_file))
+    settings = Settings(
+        _env_file=None,
+        DATABASE_PATH=str(db_file),
+        CF_ANALYZER_URL="https://example.workers.dev",
+        CF_ANALYZER_TOKEN="sync-secret",
+    )
+
+    strat = store.add_strategy(
+        user_id=100,
+        chat_id=100,
+        strategy_type="ema_rsi",
+        symbol="BTC/USDT",
+        timeframe="1h",
+        params={"usdt_amount": 50.0},
+        auto_trade=False,
+    )
+    baseline_durable = store.durable_changes
+
+    # 1. Heartbeat-only last_checked_ts / identical params updates do not bump durable_changes
+    store.update_strategy_state(strat.id, last_checked_ts=123456.0)
+    store.update_strategy_state(
+        strat.id, last_checked_ts=123471.0, params={"usdt_amount": 50.0}
+    )
+    assert store.durable_changes == baseline_durable
+
+    put_calls: list[str] = []
+    next_status = {"code": 200}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT" and request.url.path == "/state":
+            put_calls.append(request.url.params.get("mode", "testnet"))
+            if next_status["code"] == 429:
+                return httpx.Response(
+                    429,
+                    headers={"Retry-After": "1200"},
+                    json={"ok": False, "error": "KV daily write limit exceeded", "retry_after_seconds": 1200},
+                )
+            return httpx.Response(200, json={"ok": True, "mode": "testnet"})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as async_client:
+        sync = CloudStateSync(
+            settings,
+            store,
+            interval_seconds=60.0,
+            min_upload_interval_seconds=180.0,
+            client=async_client,
+        )
+        # Trigger a durable write after CloudStateSync initialized -> first real sync succeeds
+        store.append_chat_message(100, "user", "hi")
+        assert await sync.sync_now() is True
+        assert len(put_calls) == 1
+
+        # Heartbeat write alone does NOT trigger sync
+        store.update_strategy_state(strat.id, last_checked_ts=123486.0)
+        assert await sync.sync_now(force=False) is False
+        assert len(put_calls) == 1
+
+        # Meaningful signal change bumps durable_changes, but min_upload_interval throttles routine PUT
+        store.update_strategy_state(strat.id, last_signal="bullish", last_checked_ts=123501.0)
+        assert store.durable_changes > baseline_durable
+        assert await sync.sync_now(force=False) is False
+        assert len(put_calls) == 1
+
+        # Force upload when hitting 429 sets backoff and suppresses further non-forced calls
+        next_status["code"] = 429
+        assert await sync.sync_now(force=True) is False
+        assert len(put_calls) == 2
+        assert sync._backoff_until > 0.0
+
+        # Subsequent non-forced call respects backoff and does NOT hit transport
+        assert await sync.sync_now(force=False) is False
+        assert len(put_calls) == 2
+
+    store.close()
